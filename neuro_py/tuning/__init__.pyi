@@ -19,6 +19,10 @@ __all__ = (
     "find_field2",
     "map_stats2",
     "SpatialMap",
+    "adaptive_smooth",
+    "AdaptiveSmoothResult",
+    "adaptive_smooth_from_samples",
+    "SampleAdaptiveSmoothResult",
 )
 
 from .fields import (
@@ -43,3 +47,9 @@ from .fields import (
     which_field,
 )
 from .maps import SpatialMap
+from .smoothing import (
+    AdaptiveSmoothResult,
+    SampleAdaptiveSmoothResult,
+    adaptive_smooth,
+    adaptive_smooth_from_samples,
+)

@@ -1,0 +1,595 @@
+"""Smoothing of spatial firing-rate maps.
+
+Adaptive smoothing (Skaggs et al., 1996), either of binned spike-count and
+occupancy maps (``adaptive_smooth``) or directly from position samples and spike
+positions as in the Behavioural Neurology Toolbox (BNT,
+``+analyses/mapAdaptiveSmoothing.m``; ``adaptive_smooth_from_samples``).
+"""
+
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, List, NamedTuple, Optional, Sequence, Tuple, Union
+
+import numba
+import numpy as np
+from numpy.typing import ArrayLike, NDArray
+
+if TYPE_CHECKING:
+    # prange has range semantics; its annotations differ across Numba versions.
+    from builtins import range as prange
+else:
+    from numba import prange
+
+__all__ = [
+    "adaptive_smooth",
+    "AdaptiveSmoothResult",
+    "adaptive_smooth_from_samples",
+    "SampleAdaptiveSmoothResult",
+]
+
+_FALLBACKS = {"zero": 0, "nan": 1, "max_radius": 2}
+
+
+class AdaptiveSmoothResult(NamedTuple):
+    """Detailed output of `adaptive_smooth`.
+
+    Attributes
+    ----------
+    rate : np.ndarray
+        Adaptively smoothed firing rate (spikes / occupancy unit, Hz when the
+        occupancy is in seconds).
+    radius : np.ndarray
+        Radius (in bins) of the disk used for each bin. NaN for unvisited bins,
+        units without spikes, and bins that never met the criterion (unless
+        ``fallback="max_radius"``, in which case the maximum radius is stored).
+    smoothed_spikes : np.ndarray
+        Spike count summed over the disk divided by the number of visited bins
+        in the disk (the ``smoothedSpk`` output of the MATLAB implementations).
+    smoothed_occupancy : np.ndarray
+        Occupancy summed over the disk divided by the number of visited bins in
+        the disk (the ``smoothedPos`` output of the MATLAB implementations).
+    """
+
+    rate: NDArray[Any]
+    radius: NDArray[Any]
+    smoothed_spikes: NDArray[Any]
+    smoothed_occupancy: NDArray[Any]
+
+
+@lru_cache(maxsize=64)
+def _disk_offsets(
+    ndim: int, n_radii: int
+) -> Tuple[NDArray[Any], NDArray[Any]]:
+    """Integer offsets within a disk of radius ``n_radii`` bins, sorted by distance.
+
+    Returns
+    -------
+    offsets : (n_offsets, 3) int64 array (leading axes padded with zeros)
+    cut : (n_radii,) int64 array; ``offsets[:cut[r - 1]]`` is the disk of radius r.
+    """
+    axes = [np.arange(-n_radii, n_radii + 1)] * ndim
+    grids = np.meshgrid(*axes, indexing="ij")
+    offsets = np.stack([g.ravel() for g in grids], axis=1).astype(np.int64)
+    d2 = (offsets**2).sum(axis=1)
+    keep = d2 <= n_radii**2
+    offsets, d2 = offsets[keep], d2[keep]
+    order = np.lexsort(tuple(offsets[:, k] for k in range(ndim - 1, -1, -1)) + (d2,))
+    offsets, d2 = offsets[order], d2[order]
+    radii = np.arange(1, n_radii + 1)
+    cut = np.searchsorted(d2, radii**2, side="right").astype(np.int64)
+    padded = np.zeros((offsets.shape[0], 3), dtype=np.int64)
+    padded[:, 3 - ndim :] = offsets
+    padded.setflags(write=False)
+    cut.setflags(write=False)
+    return padded, cut
+
+
+def _adaptive_kernel(
+    spk, occ, alpha, offsets, cut, circular, fallback, rate, radius, sm_spk, sm_occ
+):
+    """Numba kernel. ``spk``: (n_units, n0, n1, n2); ``occ``: (n0, n1, n2)."""
+    n_units, n0, n1, n2 = spk.shape
+    n_bins = n0 * n1 * n2
+    n_radii = cut.shape[0]
+    for t in prange(n_units * n_bins):
+        u = t // n_bins
+        b = t - u * n_bins
+        i0 = b // (n1 * n2)
+        rem = b - i0 * n1 * n2
+        i1 = rem // n2
+        i2 = rem - i1 * n2
+        if occ[i0, i1, i2] <= 0.0:
+            continue  # unvisited bins are not estimated (stay NaN)
+        s_sum = 0.0
+        n_sum = 0.0
+        v_sum = 0.0
+        k = 0
+        passed = False
+        for r in range(1, n_radii + 1):
+            stop = cut[r - 1]
+            while k < stop:
+                j0 = i0 + offsets[k, 0]
+                j1 = i1 + offsets[k, 1]
+                j2 = i2 + offsets[k, 2]
+                k += 1
+                if circular[0]:
+                    j0 = j0 % n0
+                elif j0 < 0 or j0 >= n0:
+                    continue
+                if circular[1]:
+                    j1 = j1 % n1
+                elif j1 < 0 or j1 >= n1:
+                    continue
+                if circular[2]:
+                    j2 = j2 % n2
+                elif j2 < 0 or j2 >= n2:
+                    continue
+                o = occ[j0, j1, j2]
+                s_sum += spk[u, j0, j1, j2]
+                n_sum += o
+                if o > 0.0:
+                    v_sum += 1.0
+            # same expression as the MATLAB reference: alpha / (sqrt(s) * n) <= r
+            if s_sum > 0.0 and n_sum > 0.0 and alpha / (np.sqrt(s_sum) * n_sum) <= r:
+                rate[u, i0, i1, i2] = s_sum / n_sum
+                radius[u, i0, i1, i2] = r
+                sm_spk[u, i0, i1, i2] = s_sum / v_sum
+                sm_occ[u, i0, i1, i2] = n_sum / v_sum
+                passed = True
+                break
+        if not passed:
+            if fallback == 0:
+                rate[u, i0, i1, i2] = 0.0
+                sm_spk[u, i0, i1, i2] = 0.0
+                sm_occ[u, i0, i1, i2] = 0.0
+            elif fallback == 2 and n_sum > 0.0:
+                rate[u, i0, i1, i2] = s_sum / n_sum
+                radius[u, i0, i1, i2] = n_radii
+                sm_spk[u, i0, i1, i2] = s_sum / v_sum
+                sm_occ[u, i0, i1, i2] = n_sum / v_sum
+
+
+_kernel = numba.njit(parallel=True, cache=True)(_adaptive_kernel)
+
+
+def adaptive_smooth(
+    spike_counts: NDArray[Any],
+    occupancy: NDArray[Any],
+    alpha: float = 200.0,
+    max_radius: Optional[float] = None,
+    fallback: str = "zero",
+    circular: Union[bool, Sequence[bool]] = False,
+    return_details: bool = False,
+    parallel: bool = True,
+) -> Union[NDArray[Any], AdaptiveSmoothResult]:
+    """Adaptively smooth binned firing-rate maps (Skaggs et al., 1996).
+
+    For every visited bin, a disk centred on the bin is grown one bin at a
+    time (radius ``r = 1, 2, ...`` bins) until
+
+        r >= alpha / (N_occ(r) * sqrt(N_spikes(r)))
+
+    where ``N_occ(r)`` is the occupancy and ``N_spikes(r)`` the spike count
+    summed over all bins whose centres lie within ``r`` bins of the target
+    bin. The rate assigned to the bin is ``N_spikes(r) / N_occ(r)``. Bins with
+    plenty of data are smoothed
+    little, sparsely sampled or low-rate regions are smoothed more, trading
+    blurring error against sampling error.
+
+    The discretisation matches the MATLAB function
+    ``scanpix.maps.adaptiveSmooth`` (scaNpix toolbox): integer
+    radius steps starting at 1, a flat disk containing bins whose centre
+    distance is ``<= r``, no padding beyond the map edges, unvisited bins
+    left unestimated, and a maximum radius of half the largest map dimension.
+
+    Parameters
+    ----------
+    spike_counts : np.ndarray
+        Spike counts per bin, shape ``occupancy.shape`` or
+        ``(n_units, *occupancy.shape)``. NaNs are treated as 0.
+    occupancy : np.ndarray
+        Occupancy per bin (1-3 dimensions), normally in seconds. Bins with zero
+        (or NaN) occupancy are treated as unvisited.
+    alpha : float, optional
+        Scaling parameter; larger values smooth more. Default 200, the
+        default of ``scanpix.maps.adaptiveSmooth``. With occupancy in seconds
+        this also equals alpha = 10000 with occupancy in 50 Hz position
+        samples (Henriksen et al., 2010; BNT default). To convert an alpha defined with occupancy in
+        samples at ``fs`` Hz, divide it by ``fs``. Skaggs et al. (1996) wrote
+        the criterion as ``N_spikes > A / (N_occ**2 * r**2)`` with
+        ``A = 1e6`` and 20 Hz samples, i.e. ``alpha = sqrt(A) / 20 = 50``.
+    max_radius : float, optional
+        Largest radius (in bins) to try. Default ``max(occupancy.shape) / 2``.
+    fallback : {"zero", "nan", "max_radius"}, optional
+        Value for visited bins that never satisfy the criterion: 0 (default,
+        as in scaNpix and BNT), NaN (as in ``rates_adaptivesmooth.m``), or the
+        estimate over the largest disk.
+    circular : bool or sequence of bool, optional
+        Whether each axis wraps around (e.g. head direction or a circular
+        track). A single bool applies to all axes. Default False.
+    return_details : bool, optional
+        If True, return an `AdaptiveSmoothResult` with the radius map
+        and the smoothed spike/occupancy maps. Default False.
+    parallel : bool, optional
+        Use multi-threaded numba. Set False when calling from already-parallel
+        code (e.g. joblib shuffles). Default True.
+
+    Returns
+    -------
+    np.ndarray or AdaptiveSmoothResult
+        Smoothed rate map(s) with the shape of ``spike_counts``; NaN in
+        unvisited bins. Units are spikes per occupancy unit (Hz for seconds).
+        Units with no spikes get a rate of 0 in all visited bins.
+
+    Notes
+    -----
+    The radius is measured in bins, so bins should have the same physical
+    size along every axis.
+
+    References
+    ----------
+    - Skaggs WE, McNaughton BL, Wilson MA, Barnes CA (1996). Theta phase
+      precession in hippocampal neuronal populations and the compression of
+      temporal sequences. Hippocampus 6:149-172.
+    - Henriksen EJ, Colgin LL, Barnes CA, Witter MP, Moser MB, Moser EI
+      (2010). Spatial representation along the proximodistal axis of CA1.
+      Neuron 68:127-137.
+    - scaNpix, ``+scanpix/+maps/adaptiveSmooth.m``:
+      https://github.com/LaurenzMuessig/scaNpix
+    - ``scan/rates_adaptivesmooth.m``: https://github.com/isavars/IV_phd
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from neuro_py.tuning.smoothing import adaptive_smooth
+    >>> rng = np.random.default_rng(0)
+    >>> occupancy = rng.uniform(0.1, 2.0, size=(20, 20))  # seconds
+    >>> spikes = rng.poisson(3.0 * occupancy)
+    >>> rate = adaptive_smooth(spikes, occupancy, alpha=200)
+    >>> rate.shape
+    (20, 20)
+    """
+    occ = np.asarray(occupancy, dtype=np.float64)
+    spk = np.asarray(spike_counts, dtype=np.float64)
+    if occ.ndim < 1 or occ.ndim > 3:
+        raise ValueError("occupancy must have 1, 2 or 3 dimensions")
+    if spk.shape == occ.shape:
+        single = True
+        spk = spk[None]
+    elif spk.ndim == occ.ndim + 1 and spk.shape[1:] == occ.shape:
+        single = False
+    else:
+        raise ValueError(
+            f"spike_counts shape {spk.shape} must equal occupancy shape {occ.shape} "
+            "or be (n_units, *occupancy.shape)"
+        )
+    alpha = _positive_scalar(alpha, "alpha")
+    if fallback not in _FALLBACKS:
+        raise ValueError(f"fallback must be one of {sorted(_FALLBACKS)}")
+
+    occ = np.where(np.isnan(occ), 0.0, occ)
+    spk = np.where(np.isnan(spk), 0.0, spk)
+    if (occ < 0).any() or (spk < 0).any():
+        raise ValueError("spike_counts and occupancy must be non-negative")
+
+    ndim = occ.ndim
+    if np.isscalar(circular) or isinstance(circular, (bool, np.bool_)):
+        circ = [bool(circular)] * ndim
+    else:
+        circ = [bool(c) for c in circular]
+        if len(circ) != ndim:
+            raise ValueError("circular must be a bool or have one entry per axis")
+    circ3 = np.array([False] * (3 - ndim) + circ, dtype=np.bool_)
+
+    if max_radius is None:
+        max_radius = max(occ.shape) / 2.0
+    n_radii = int(np.floor(max_radius))
+    if n_radii < 1:
+        raise ValueError("max_radius must be at least 1 bin")
+    offsets, cut = _disk_offsets(ndim, n_radii)
+
+    shape3 = (1,) * (3 - ndim) + occ.shape
+    occ3 = np.ascontiguousarray(occ.reshape(shape3))
+    spk4 = np.ascontiguousarray(spk.reshape((spk.shape[0],) + shape3))
+    out = [np.full(spk4.shape, np.nan) for _ in range(4)]
+
+    n_threads = numba.get_num_threads()
+    if not parallel:
+        numba.set_num_threads(1)
+    try:
+        _kernel(
+            spk4, occ3, alpha, offsets, cut, circ3, _FALLBACKS[fallback], *out
+        )
+    finally:
+        numba.set_num_threads(n_threads)
+    rate, radius, sm_spk, sm_occ = out
+
+    # units without spikes: exact estimate is 0 everywhere visited
+    silent = spk4.reshape(spk4.shape[0], -1).sum(axis=1) == 0
+    if silent.any():
+        visited = np.broadcast_to(occ3 > 0, spk4.shape[1:])
+        for arr in (rate, sm_spk):
+            arr[silent] = np.where(visited, 0.0, np.nan)
+        radius[silent] = np.nan
+        sm_occ[silent] = np.where(visited, occ3, np.nan)
+
+    rate, radius, sm_spk, sm_occ = (a.reshape((-1,) + occ.shape) for a in out)
+    if single:
+        rate, radius, sm_spk, sm_occ = rate[0], radius[0], sm_spk[0], sm_occ[0]
+    if return_details:
+        return AdaptiveSmoothResult(rate, radius, sm_spk, sm_occ)
+    return rate
+
+
+# ---------------------------------------------------------------------------
+# Binless (sample-based) adaptive smoothing, as in BNT mapAdaptiveSmoothing
+# ---------------------------------------------------------------------------
+class SampleAdaptiveSmoothResult(NamedTuple):
+    """Output of `adaptive_smooth_from_samples`.
+
+    Attributes
+    ----------
+    rate : np.ndarray
+        Adaptively smoothed firing rate in Hz, shape ``(*n_bins)`` for one unit
+        or ``(n_units, *n_bins)``.
+    edges : list of np.ndarray
+        Bin edges along each dimension (useful when the grid was derived from
+        the data with ``bin_size``).
+    radius : np.ndarray
+        Disk radius (in bins) used for each bin; NaN where the criterion was
+        never met (``max_radius`` with ``fallback="max_radius"``).
+    spike_count : np.ndarray
+        Number of spikes inside the disk; 0 where the criterion was never met
+        (unless ``fallback="max_radius"``).
+    occupancy : np.ndarray
+        Time (s) spent inside the disk, i.e. the BNT ``posPdf`` before
+        normalisation; 0 where the criterion was never met (unless
+        ``fallback="max_radius"``).
+    """
+
+    rate: NDArray[Any]
+    edges: List[NDArray[Any]]
+    radius: NDArray[Any]
+    spike_count: NDArray[Any]
+    occupancy: NDArray[Any]
+
+
+@numba.njit(parallel=True, cache=True)
+def _disk_cumcounts(points, centres, radsq):
+    """counts[b, r] = number of points with squared distance <= radsq[r] to centre b."""
+    n_centres = centres.shape[0]
+    n_radii = radsq.shape[0]
+    out = np.zeros((n_centres, n_radii), dtype=np.int64)
+    for b in prange(n_centres):
+        for k in range(points.shape[0]):
+            d2 = 0.0
+            for a in range(points.shape[1]):
+                d = points[k, a] - centres[b, a]
+                d2 += d * d
+            if d2 <= radsq[n_radii - 1]:
+                # first radius whose square is >= d2
+                out[b, np.searchsorted(radsq, d2)] += 1
+        for r in range(1, n_radii):
+            out[b, r] += out[b, r - 1]
+    return out
+
+
+def _positive_scalar(value: Any, name: str) -> float:
+    """Return ``value`` as a float, raising unless it is a positive real scalar."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(f"{name} must be a positive scalar")
+    out = float(value)
+    if not out > 0:
+        raise ValueError(f"{name} must be a positive scalar")
+    return out
+
+
+def _as_points(arr: ArrayLike, n_dims: Optional[int], name: str) -> NDArray[Any]:
+    out = np.asarray(arr, dtype=np.float64)
+    if out.ndim == 1:
+        out = out[:, None]
+    if out.ndim != 2:
+        raise ValueError(f"{name} must have shape (n_samples,) or (n_samples, n_dims)")
+    if n_dims is None and not 1 <= out.shape[1] <= 3:
+        raise ValueError(
+            f"{name} has {out.shape[1]} columns; expected (n_samples, n_dims) with "
+            "1-3 dims (transpose nelpy-style (n_dims, n_samples) data)"
+        )
+    if n_dims is not None and out.shape[1] != n_dims:
+        raise ValueError(f"{name} must have {n_dims} column(s), like positions")
+    return out[~np.isnan(out).any(axis=1)]
+
+
+def adaptive_smooth_from_samples(
+    positions: NDArray[Any],
+    spike_positions: Union[NDArray[Any], Sequence[NDArray[Any]]],
+    fs: float,
+    bin_size: Optional[float] = None,
+    edges: Optional[Union[NDArray[Any], Sequence[NDArray[Any]]]] = None,
+    alpha: float = 200.0,
+    max_radius: Optional[float] = None,
+    fallback: str = "zero",
+    min_time: float = 0.0,
+) -> SampleAdaptiveSmoothResult:
+    """Adaptively smoothed rate maps from raw position samples (as in BNT).
+
+    Port of ``analyses.mapAdaptiveSmoothing`` from the Behavioural Neurology
+    Toolbox (BNT), generalised to 1-3 dimensions. Unlike
+    `adaptive_smooth`, nothing is binned first: for every bin centre a disk
+    of radius ``r * w`` (``w`` = bin width, ``r = 1, 2, ...``) is grown until
+
+        r >= alpha * fs / (n(r) * sqrt(s(r)))
+
+    where ``n(r)`` is the number of position samples and ``s(r)`` the number
+    of spikes within the disk. The rate is ``s * fs / n`` (Hz).
+
+    BNT behaviour that is kept:
+
+    - every bin is estimated, including bins the animal never entered (mask
+      them yourself, e.g. with an occupancy histogram, if needed);
+    - the default grid starts at the minimum position, with
+      ``ceil((max - min) / bin_size)`` bins per dimension;
+    - the default maximum radius is the largest number of bins along any
+      dimension;
+    - ``min_time`` is compared with the time spent inside the disk (BNT
+      ``posPdf``), which is 0 where the criterion was never met.
+
+    Parameters
+    ----------
+    positions : np.ndarray
+        Position samples, shape ``(n_samples,)`` or ``(n_samples, n_dims)``
+        with 1-3 dims, sampled at ``fs``. Samples containing NaN are ignored.
+        Restrict to running periods beforehand if needed.
+    spike_positions : np.ndarray or sequence of np.ndarray
+        Position of the animal at each spike, shape ``(n_spikes,)`` or
+        ``(n_spikes, n_dims)`` for one unit, or a list with one such array per
+        unit (e.g. ``np.interp(spike_times, t, x)``). Several units, or several
+        shuffles of one unit, in one call share the occupancy computation.
+    fs : float
+        Position sampling rate (Hz).
+    bin_size : float, optional
+        Bin width (same units as positions), used with the BNT default grid.
+        Give either ``bin_size`` or ``edges``.
+    edges : np.ndarray or sequence of np.ndarray, optional
+        Bin edges, one array per dimension (an array alone for 1D). Bins must
+        all have the same width.
+    alpha : float, optional
+        Scaling parameter with occupancy in seconds (larger = smoother).
+        Default 200, equal to BNT's default ``alphaValue = 10000`` with 50 Hz
+        positions (BNT alpha in samples = ``alpha * fs``).
+    max_radius : float, optional
+        Largest radius in bins. Default: the largest number of bins along any
+        dimension (BNT).
+    fallback : {"zero", "nan", "max_radius"}, optional
+        Rate where the criterion is never met: 0 (default, BNT), NaN, or the
+        estimate over the largest disk. Units without spikes never meet the
+        criterion, so they get this value everywhere.
+    min_time : float, optional
+        Bins whose disk occupancy (s) is below this become NaN. Default 0.
+
+    Returns
+    -------
+    SampleAdaptiveSmoothResult
+        Named tuple ``(rate, edges, radius, spike_count, occupancy)``. Maps
+        have shape ``(*n_bins)`` for one unit or ``(n_units, *n_bins)``, with
+        the first axis along the first position column (x), unlike BNT's
+        ``map.z`` which is (y, x).
+
+    Notes
+    -----
+    Cost is O(n_bins x (n_samples + n_spikes)) per call; the occupancy part
+    is computed once for all units.
+
+    References
+    ----------
+    - Skaggs WE, McNaughton BL, Wilson MA, Barnes CA (1996). Hippocampus
+      6:149-172.
+    - Henriksen EJ, Colgin LL, Barnes CA, Witter MP, Moser MB, Moser EI
+      (2010). Neuron 68:127-137.
+    - Behavioural Neurology Toolbox (BNT), ``+analyses/mapAdaptiveSmoothing.m``,
+      as distributed in https://github.com/kavli-ntnu/MINI2P_toolbox
+      (``Analysis/+analyses/mapAdaptiveSmoothing.m``).
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from neuro_py.tuning.smoothing import adaptive_smooth_from_samples
+    >>> rng = np.random.default_rng(0)
+    >>> pos = rng.uniform(0, 100, size=(5000, 2))
+    >>> spk = pos[rng.random(5000) < 0.05]
+    >>> res = adaptive_smooth_from_samples(pos, spk, fs=50, bin_size=10)
+    >>> res.rate.shape
+    (10, 10)
+    """
+    fs = _positive_scalar(fs, "fs")
+    alpha = _positive_scalar(alpha, "alpha")
+    if fallback not in _FALLBACKS:
+        raise ValueError(f"fallback must be one of {sorted(_FALLBACKS)}")
+
+    pos = _as_points(positions, None, "positions")
+    n_dims = pos.shape[1]
+    if pos.shape[0] == 0:
+        raise ValueError("positions contain no valid (non-NaN) samples")
+
+    spike_list: List[ArrayLike]
+    if isinstance(spike_positions, np.ndarray) or (
+        len(spike_positions) > 0 and np.ndim(spike_positions[0]) == 0
+    ):
+        single = True
+        spike_list = [spike_positions]
+    else:
+        single = False
+        spike_list = list(spike_positions)
+    spikes = [_as_points(sp, n_dims, "spike_positions") for sp in spike_list]
+
+    # grid
+    if (bin_size is None) == (edges is None):
+        raise ValueError("give exactly one of bin_size or edges")
+    if edges is None:
+        w = _positive_scalar(bin_size, "bin_size")
+        grid: List[NDArray[Any]] = []
+        for a in range(n_dims):
+            start = pos[:, a].min()
+            n = max(int(np.ceil((pos[:, a].max() - start) / w)), 1)
+            grid.append(start + w * np.arange(n + 1))
+    else:
+        edge_seq: List[ArrayLike] = (
+            [edges] if isinstance(edges, np.ndarray) and edges.ndim == 1 else list(edges)
+        )
+        grid = [np.asarray(e, dtype=np.float64) for e in edge_seq]
+        if len(grid) != n_dims or any(e.ndim != 1 or e.size < 2 for e in grid):
+            raise ValueError("edges must give one 1D array (>= 2 edges) per dimension")
+        widths = np.concatenate([np.diff(e) for e in grid])
+        if not np.allclose(widths, widths[0]) or not widths[0] > 0:
+            raise ValueError("all bins must have the same positive width")
+        w = float(widths[0])
+    shape = tuple(e.size - 1 for e in grid)
+    # centres as in BNT: start + (w/2 + k*w)
+    centres_1d = [e[0] + (w / 2 + w * np.arange(n)) for e, n in zip(grid, shape)]
+    grids = np.meshgrid(*centres_1d, indexing="ij")
+    centres = np.ascontiguousarray(np.stack([g.ravel() for g in grids], axis=1))
+
+    if max_radius is None:
+        max_radius = max(shape)
+    n_radii = int(np.floor(max_radius))
+    if n_radii < 1:
+        raise ValueError("max_radius must be at least 1 bin")
+    radii = np.arange(1, n_radii + 1)
+    radsq = (radii * w) ** 2
+
+    n_cum = _disk_cumcounts(pos, centres, radsq).astype(np.float64)  # (n_bins, R)
+    alpha_samples = alpha * fs
+
+    n_units = len(spikes)
+    rate = np.empty((n_units, centres.shape[0]))
+    radius = np.empty_like(rate)
+    spk_out = np.empty_like(rate)
+    occ_out = np.empty_like(rate)
+    rows = np.arange(centres.shape[0])
+    for u, sp in enumerate(spikes):
+        s_cum = _disk_cumcounts(sp, centres, radsq).astype(np.float64)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            # same expression as BNT: r >= alpha / (n * sqrt(s))
+            ok = radii[None, :] >= alpha_samples / (n_cum * np.sqrt(s_cum))
+        found = ok.any(axis=1)
+        first = np.where(found, ok.argmax(axis=1), n_radii - 1)
+        n = n_cum[rows, first]
+        s = s_cum[rows, first]
+        keep = found | (fallback == "max_radius")
+        with np.errstate(divide="ignore", invalid="ignore"):
+            r_u = np.where(keep & (n > 0), s / (n / fs), np.nan)
+        if fallback == "zero":
+            r_u[~found] = 0.0
+        occ_u = np.where(keep, n / fs, 0.0)
+        r_u[occ_u < min_time] = np.nan
+        rate[u] = r_u
+        radius[u] = np.where(keep, radii[first], np.nan)
+        spk_out[u] = np.where(keep, s, 0.0)
+        occ_out[u] = occ_u
+
+    outs = [a.reshape((n_units,) + shape) for a in (rate, radius, spk_out, occ_out)]
+    if single:
+        outs = [a[0] for a in outs]
+    rate, radius, spk_out, occ_out = outs
+    return SampleAdaptiveSmoothResult(rate, grid, radius, spk_out, occ_out)

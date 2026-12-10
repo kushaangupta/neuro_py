@@ -96,6 +96,11 @@ tutorials:
     title: Spatial Maps
     description: Build place fields and spatial tuning curves from freely moving data.
 
+  adaptive_smoothing:
+    icon: material-blur
+    title: Adaptive Smoothing
+    description: Smooth rate maps with adaptive kernels (Skaggs et al., 1996) that grow where data are sparse.
+
   peth_tutorial:
     icon: material-chart-timeline-variant
     title: Peri-Event Analysis
