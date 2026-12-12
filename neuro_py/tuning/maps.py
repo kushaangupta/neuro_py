@@ -177,6 +177,34 @@ def _spike_counts_to_rates(
     np.divide(counts, denominator, where=denominator != 0, out=counts)
 
 
+def _apply_background_rate(
+    ratemap: NDArray[Any],
+    occupancy: NDArray[Any],
+    minbgrate: Union[int, float],
+    smooth_method: str,
+) -> None:
+    """Raise rates below ``minbgrate`` to it, in place.
+
+    Adaptive maps have no estimate in unvisited bins, which stay 0.
+    """
+    low = ratemap < minbgrate
+    if smooth_method == "adaptive":
+        low &= occupancy > 0
+    ratemap[low] = minbgrate
+
+
+_SPATIALMAP_FALLBACKS = ("zero", "max_radius")
+
+
+def _check_adaptive_fallback(fallback: Any) -> None:
+    if fallback not in _SPATIALMAP_FALLBACKS:
+        raise ValueError(
+            "adaptive_fallback must be 'zero' or 'max_radius' in SpatialMap, got "
+            f"{fallback!r}; use neuro_py.tuning.smoothing.adaptive_smooth "
+            "directly to keep NaN in bins that never meet the criterion"
+        )
+
+
 def _check_smooth_method(smooth_method: str, smooth_before_division: bool) -> None:
     """Validate the smoothing method and its combination with other options."""
     if smooth_method not in ("gaussian", "adaptive"):
@@ -310,7 +338,7 @@ class NDimensionalBinner:
             ratemap = self._compute_ratemap_nd(st_data, pos_data, occupancy, bin_edges)
 
         # Apply minimum background firing rate (before minimum duration check)
-        ratemap[ratemap < minbgrate] = minbgrate
+        _apply_background_rate(ratemap, occupancy, minbgrate, smooth_method)
 
         # Apply minimum background occupancy (after minimum background firing rate).
         # Adaptive maps pool data over a disk, so low-occupancy bins keep their
@@ -455,7 +483,15 @@ class NDimensionalBinner:
                 "smooth_method='adaptive' requires spike trains "
                 "(nelpy.SpikeTrainArray), not analog signals"
             )
-        rate = adaptive_smooth(counts, occupancy, **(adaptive_kwargs or {}))
+        kwargs = dict(adaptive_kwargs or {})
+        _check_adaptive_fallback(kwargs.get("fallback", "zero"))
+        # Spike positions are interpolated between position samples, so a spike
+        # can land in a bin without sampled dwell. Its time is missing from the
+        # occupancy, so drop it rather than let it inflate neighbouring bins
+        # (interpolate_dwell=True gives such bins their dwell along the path).
+        counts = np.where(occupancy > 0, counts, 0.0)
+        # With fallback "zero" or "max_radius", only unvisited bins are NaN.
+        rate = adaptive_smooth(counts, occupancy, **kwargs)
         return np.nan_to_num(np.asarray(rate), nan=0.0)
 
     def _compute_ratemap_nd(
@@ -674,8 +710,13 @@ class SpatialMap(NDimensionalBinner):
         Largest adaptive smoothing radius in bins. Default None
         (half the largest map dimension).
     adaptive_fallback : str, optional
-        Rate for bins that never meet the adaptive criterion: "zero" (default),
-        "nan" or "max_radius". Unvisited bins are always 0 in the map.
+        Rate for visited bins that never meet the adaptive criterion: "zero"
+        (default) or "max_radius" (the estimate over the largest disk).
+        Unvisited bins are always 0 in the map. ``minbgrate`` applies to every
+        visited bin, so it also replaces the 0 of bins that fail the criterion.
+        Spikes in bins without sampled dwell time are dropped, as in the
+        Gaussian maps. For NaN in bins that never meet the criterion, call
+        `neuro_py.tuning.smoothing.adaptive_smooth` with ``fallback="nan"``.
 
     Attributes
     ----------
@@ -900,6 +941,7 @@ class SpatialMap(NDimensionalBinner):
                 )
             if self.dim > 3:
                 raise ValueError("smooth_method='adaptive' supports at most 3 dimensions")
+            _check_adaptive_fallback(adaptive_fallback)
             if not np.allclose(self.s_binsize_array, self.s_binsize_array[0]):
                 warnings.warn(
                     "Adaptive smoothing measures its radius in bins; with unequal "
@@ -1096,7 +1138,7 @@ class SpatialMap(NDimensionalBinner):
 
         # enforce minimum background firing rate
         # background firing rate of xx Hz
-        ratemap[ratemap < self.minbgrate] = self.minbgrate
+        _apply_background_rate(ratemap, occupancy, self.minbgrate, self.smooth_method)
 
         # enforce minimum background occupancy (Gaussian only: adaptive maps pool
         # data over a disk, so low-occupancy bins keep their estimate)
@@ -1327,7 +1369,7 @@ class SpatialMap(NDimensionalBinner):
 
         # enforce minimum background firing rate
         # background firing rate of xx Hz
-        ratemap[ratemap < self.minbgrate] = self.minbgrate
+        _apply_background_rate(ratemap, occupancy, self.minbgrate, self.smooth_method)
 
         # Coordinate labels and physical smoothing widths must use the same
         # extent as the histograms, including bins extending past requested bounds.
@@ -1821,6 +1863,10 @@ class SpatialMap(NDimensionalBinner):
         firingRateMap["smooth_method"] = self.smooth_method
         if self.smooth_method == "adaptive":
             firingRateMap["adaptive_alpha"] = self.adaptive_alpha
+            firingRateMap["adaptive_max_radius"] = (
+                np.nan if self.adaptive_max_radius is None else self.adaptive_max_radius
+            )
+            firingRateMap["adaptive_fallback"] = self.adaptive_fallback
 
         # store position speed and timestamps
         if self.speed is None:

@@ -27,6 +27,12 @@ __all__ = [
 ]
 
 _FALLBACKS = {"zero": 0, "nan": 1, "max_radius": 2}
+# Memory budget for the (bins x radii) arrays that adaptive_smooth_from_samples
+# holds at once: integer and float cumulative counts for positions and spikes,
+# three float temporaries of the criterion and a boolean mask, about 57 bytes
+# per element.
+_SAMPLE_CHUNK_BYTES = 256 * 2**20
+_SAMPLE_BYTES_PER_ELEMENT = 64
 
 
 class AdaptiveSmoothResult(NamedTuple):
@@ -55,32 +61,55 @@ class AdaptiveSmoothResult(NamedTuple):
     smoothed_occupancy: NDArray[Any]
 
 
-@lru_cache(maxsize=64)
+# Largest bounding box of candidate offsets built in one table (about 0.5 GB
+# of temporaries). Larger disks need a smaller max_radius or bigger bins.
+_MAX_OFFSET_BOX = 50_000_000
+
+
+@lru_cache(maxsize=8)
 def _disk_offsets(
-    ndim: int, n_radii: int
+    shape: Tuple[int, int, int], circular: Tuple[bool, bool, bool], n_radii: int
 ) -> Tuple[NDArray[Any], NDArray[Any]]:
     """Integer offsets within a disk of radius ``n_radii`` bins, sorted by distance.
 
+    Only offsets that can reach another bin of a map of size ``shape`` are
+    kept: up to ``n - 1`` bins along a non-circular axis, and one offset per
+    bin along a circular axis (``-(n - 1) // 2`` to ``n // 2``), so a disk
+    wider than the circle counts each bin once.
+
     Returns
     -------
-    offsets : (n_offsets, 3) int64 array (leading axes padded with zeros)
+    offsets : (n_offsets, 3) int64 array
     cut : (n_radii,) int64 array; ``offsets[:cut[r - 1]]`` is the disk of radius r.
     """
-    axes = [np.arange(-n_radii, n_radii + 1)] * ndim
-    grids = np.meshgrid(*axes, indexing="ij")
-    offsets = np.stack([g.ravel() for g in grids], axis=1).astype(np.int64)
-    d2 = (offsets**2).sum(axis=1)
-    keep = d2 <= n_radii**2
-    offsets, d2 = offsets[keep], d2[keep]
-    order = np.lexsort(tuple(offsets[:, k] for k in range(ndim - 1, -1, -1)) + (d2,))
-    offsets, d2 = offsets[order], d2[order]
+    axes = []
+    for n, circ in zip(shape, circular):
+        if circ:
+            # one representative per bin; for even n, +n/2 stands for -n/2
+            low, high = -((n - 1) // 2), n // 2
+        else:
+            low, high = -(n - 1), n - 1
+        axes.append(np.arange(max(low, -n_radii), min(high, n_radii) + 1))
+    box = int(np.prod([a.size for a in axes], dtype=np.float64))
+    if box > _MAX_OFFSET_BOX:
+        raise ValueError(
+            f"a disk of radius {n_radii} bins on a map of shape {shape} needs "
+            f"{box:,} candidate offsets; use a smaller max_radius or larger bins"
+        )
+    d2_box = (
+        axes[0][:, None, None] ** 2 + axes[1][None, :, None] ** 2 + axes[2][None, None, :] ** 2
+    )
+    idx = np.nonzero(d2_box <= n_radii**2)
+    offsets = np.stack([a[i] for a, i in zip(axes, idx)], axis=1).astype(np.int64)
+    d2 = d2_box[idx]
+    del d2_box
+    order = np.lexsort((offsets[:, 2], offsets[:, 1], offsets[:, 0], d2))
+    offsets, d2 = np.ascontiguousarray(offsets[order]), d2[order]
     radii = np.arange(1, n_radii + 1)
     cut = np.searchsorted(d2, radii**2, side="right").astype(np.int64)
-    padded = np.zeros((offsets.shape[0], 3), dtype=np.int64)
-    padded[:, 3 - ndim :] = offsets
-    padded.setflags(write=False)
+    offsets.setflags(write=False)
     cut.setflags(write=False)
-    return padded, cut
+    return offsets, cut
 
 
 def _adaptive_kernel(
@@ -185,7 +214,10 @@ def adaptive_smooth(
     ----------
     spike_counts : np.ndarray
         Spike counts per bin, shape ``occupancy.shape`` or
-        ``(n_units, *occupancy.shape)``. NaNs are treated as 0.
+        ``(n_units, *occupancy.shape)``. NaNs are treated as 0. Counts in
+        bins without occupancy are pooled like any other, as in scaNpix;
+        remove them first if spike positions and occupancy come from
+        different sources (`SpatialMap` does).
     occupancy : np.ndarray
         Occupancy per bin (1-3 dimensions), normally in seconds. Bins with zero
         (or NaN) occupancy are treated as unvisited.
@@ -198,14 +230,21 @@ def adaptive_smooth(
         the criterion as ``N_spikes > A / (N_occ**2 * r**2)`` with
         ``A = 1e6`` and 20 Hz samples, i.e. ``alpha = sqrt(A) / 20 = 50``.
     max_radius : float, optional
-        Largest radius (in bins) to try. Default ``max(occupancy.shape) / 2``.
+        Largest radius (in bins) to try. Default ``max(occupancy.shape) / 2``,
+        and at least 1.
     fallback : {"zero", "nan", "max_radius"}, optional
         Value for visited bins that never satisfy the criterion: 0 (default,
         as in scaNpix and BNT), NaN (as in ``rates_adaptivesmooth.m``), or the
         estimate over the largest disk.
     circular : bool or sequence of bool, optional
         Whether each axis wraps around (e.g. head direction or a circular
-        track). A single bool applies to all axes. Default False.
+        track). A single bool applies to all axes. Default False. Distances
+        along a circular axis are measured the short way round, and a disk
+        wider than the circle counts each bin once. This differs from
+        scaNpix, whose circular filtering counts bins again once the disk
+        wraps past them; the two agree while the radius stays below half the
+        circle. Once the disk covers the map its counts stop changing, but
+        larger radii are still tried against the criterion.
     return_details : bool, optional
         If True, return an `AdaptiveSmoothResult` with the radius map
         and the smoothed spike/occupancy maps. Default False.
@@ -281,13 +320,16 @@ def adaptive_smooth(
     circ3 = np.array([False] * (3 - ndim) + circ, dtype=np.bool_)
 
     if max_radius is None:
-        max_radius = max(occ.shape) / 2.0
-    n_radii = int(np.floor(max_radius))
-    if n_radii < 1:
-        raise ValueError("max_radius must be at least 1 bin")
-    offsets, cut = _disk_offsets(ndim, n_radii)
+        n_radii = max(int(np.floor(max(occ.shape) / 2.0)), 1)
+    else:
+        n_radii = int(np.floor(max_radius))
+        if n_radii < 1:
+            raise ValueError("max_radius must be at least 1 bin")
 
     shape3 = (1,) * (3 - ndim) + occ.shape
+    offsets, cut = _disk_offsets(
+        tuple(int(n) for n in shape3), tuple(bool(c) for c in circ3), n_radii
+    )
     occ3 = np.ascontiguousarray(occ.reshape(shape3))
     spk4 = np.ascontiguousarray(spk.reshape((spk.shape[0],) + shape3))
     out = [np.full(spk4.shape, np.nan) for _ in range(4)]
@@ -541,8 +583,10 @@ def adaptive_smooth_from_samples(
         if len(grid) != n_dims or any(e.ndim != 1 or e.size < 2 for e in grid):
             raise ValueError("edges must give one 1D array (>= 2 edges) per dimension")
         widths = np.concatenate([np.diff(e) for e in grid])
-        if not np.allclose(widths, widths[0]) or not widths[0] > 0:
-            raise ValueError("all bins must have the same positive width")
+        if not np.all(np.isfinite(widths) & (widths > 0)):
+            raise ValueError("bin edges must be finite and strictly increasing")
+        if not np.allclose(widths, widths[0], rtol=1e-9, atol=0):
+            raise ValueError("all bins must have the same width")
         w = float(widths[0])
     shape = tuple(e.size - 1 for e in grid)
     # centres as in BNT: start + (w/2 + k*w)
@@ -558,35 +602,40 @@ def adaptive_smooth_from_samples(
     radii = np.arange(1, n_radii + 1)
     radsq = (radii * w) ** 2
 
-    n_cum = _disk_cumcounts(pos, centres, radsq).astype(np.float64)  # (n_bins, R)
     alpha_samples = alpha * fs
-
     n_units = len(spikes)
     rate = np.empty((n_units, centres.shape[0]))
     radius = np.empty_like(rate)
     spk_out = np.empty_like(rate)
     occ_out = np.empty_like(rate)
-    rows = np.arange(centres.shape[0])
-    for u, sp in enumerate(spikes):
-        s_cum = _disk_cumcounts(sp, centres, radsq).astype(np.float64)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            # same expression as BNT: r >= alpha / (n * sqrt(s))
-            ok = radii[None, :] >= alpha_samples / (n_cum * np.sqrt(s_cum))
-        found = ok.any(axis=1)
-        first = np.where(found, ok.argmax(axis=1), n_radii - 1)
-        n = n_cum[rows, first]
-        s = s_cum[rows, first]
-        keep = found | (fallback == "max_radius")
-        with np.errstate(divide="ignore", invalid="ignore"):
-            r_u = np.where(keep & (n > 0), s / (n / fs), np.nan)
-        if fallback == "zero":
-            r_u[~found] = 0.0
-        occ_u = np.where(keep, n / fs, 0.0)
-        r_u[occ_u < min_time] = np.nan
-        rate[u] = r_u
-        radius[u] = np.where(keep, radii[first], np.nan)
-        spk_out[u] = np.where(keep, s, 0.0)
-        occ_out[u] = occ_u
+    # Cumulative counts are (bins, radii) matrices; process bin centres in
+    # chunks so memory stays bounded on large grids.
+    chunk = max(1, _SAMPLE_CHUNK_BYTES // (_SAMPLE_BYTES_PER_ELEMENT * n_radii))
+    for lo in range(0, centres.shape[0], chunk):
+        sl = slice(lo, min(lo + chunk, centres.shape[0]))
+        part = np.ascontiguousarray(centres[sl])
+        rows = np.arange(part.shape[0])
+        n_cum = _disk_cumcounts(pos, part, radsq).astype(np.float64)
+        for u, sp in enumerate(spikes):
+            s_cum = _disk_cumcounts(sp, part, radsq).astype(np.float64)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                # same expression as BNT: r >= alpha / (n * sqrt(s))
+                ok = radii[None, :] >= alpha_samples / (n_cum * np.sqrt(s_cum))
+            found = ok.any(axis=1)
+            first = np.where(found, ok.argmax(axis=1), n_radii - 1)
+            n = n_cum[rows, first]
+            s = s_cum[rows, first]
+            keep = found | (fallback == "max_radius")
+            with np.errstate(divide="ignore", invalid="ignore"):
+                r_u = np.where(keep & (n > 0), s / (n / fs), np.nan)
+            if fallback == "zero":
+                r_u[~found] = 0.0
+            occ_u = np.where(keep, n / fs, 0.0)
+            r_u[occ_u < min_time] = np.nan
+            rate[u, sl] = r_u
+            radius[u, sl] = np.where(keep, radii[first], np.nan)
+            spk_out[u, sl] = np.where(keep, s, 0.0)
+            occ_out[u, sl] = occ_u
 
     outs = [a.reshape((n_units,) + shape) for a in (rate, radius, spk_out, occ_out)]
     if single:

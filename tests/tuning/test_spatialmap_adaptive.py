@@ -57,8 +57,10 @@ def _expected(sm, t, pos, alpha=200.0, fallback="zero"):
         sp = np.vstack([np.interp(spk, t, p) for p in pos]).T
         counts.append(np.histogramdd(sp, bins=edges)[0])
     occ = sm.tc.occupancy
-    # unvisited bins -> 0; min_duration is not applied in adaptive mode
-    return np.nan_to_num(adaptive_smooth(np.stack(counts), occ, alpha=alpha, fallback=fallback))
+    # spikes in bins without sampled dwell are dropped; unvisited bins -> 0;
+    # min_duration is not applied in adaptive mode
+    counts = np.where(occ > 0, np.stack(counts), 0)
+    return np.nan_to_num(adaptive_smooth(counts, occ, alpha=alpha, fallback=fallback))
 
 
 @pytest.fixture(scope="module")
@@ -76,8 +78,9 @@ def test_adaptive_2d_matches_function(data2d):
 def test_adaptive_1d_matches_function():
     t, pos, pos_asa, st = _data(1)
     sm = SpatialMap(pos_asa, st, speed_thres=0, s_binsize=2, dim_minmax=[[0, 100]],
-                    smooth_method="adaptive", adaptive_alpha=50, adaptive_fallback="nan")
-    np.testing.assert_allclose(sm.tc.ratemap, _expected(sm, t, pos, alpha=50, fallback="nan"),
+                    smooth_method="adaptive", adaptive_alpha=50, adaptive_fallback="max_radius")
+    np.testing.assert_allclose(sm.tc.ratemap,
+                               _expected(sm, t, pos, alpha=50, fallback="max_radius"),
                                rtol=1e-12, atol=1e-12)
 
 
@@ -164,10 +167,12 @@ def test_shuffle_runs_and_disables_nested_threading(data2d, monkeypatch):
     assert sm._adaptive_parallel is True
 
 
-def test_save_mat_file_records_smoothing(data2d, tmp_path):
+@pytest.mark.parametrize("max_radius", [None, 6])
+def test_save_mat_file_records_smoothing(data2d, tmp_path, max_radius):
     _, _, pos_asa, st = data2d
     sm = SpatialMap(pos_asa, st, speed_thres=1, s_binsize=5, dim_minmax=[[0, 100], [0, 100]],
                     smooth_method="adaptive", adaptive_alpha=100,
+                    adaptive_max_radius=max_radius, adaptive_fallback="max_radius",
                     place_field_min_size=10, place_field_max_size=200)
     sm.find_fields()  # save_mat_file needs field masks
     basepath = str(tmp_path / "session")
@@ -176,6 +181,12 @@ def test_save_mat_file_records_smoothing(data2d, tmp_path):
     out = loadmat(os.path.join(basepath, "session.ratemap.firingRateMap.mat"))["firingRateMap"]
     assert out["smooth_method"][0, 0][0] == "adaptive"
     assert np.asarray(out["adaptive_alpha"][0, 0]).item() == 100
+    assert out["adaptive_fallback"][0, 0][0] == "max_radius"
+    saved_radius = np.asarray(out["adaptive_max_radius"][0, 0]).item()
+    if max_radius is None:
+        assert np.isnan(saved_radius)  # MATLAB has no None; NaN means the default
+    else:
+        assert saved_radius == max_radius
 
 
 def test_invalid_options(data2d):
@@ -219,3 +230,80 @@ def test_adaptive_with_interpolated_dwell(data2d):
     )
     tc_base, _ = sm.map_2d(use_base_class=True)
     np.testing.assert_allclose(tc_base.ratemap, sm.tc.ratemap, rtol=1e-12, atol=1e-12)
+
+
+# --------------------------------------------------------------- review fixes
+def _jump_session():
+    """Position samples that jump over the bin [10, 20) at every crossing.
+
+    Samples alternate between x = 5 and x = 25 on a 1D track with 10 cm bins,
+    so the middle bin never holds a position sample. Spikes are placed exactly
+    halfway between samples, at interpolated x = 15.
+    """
+    n = 2000
+    t = np.arange(n) / FS
+    x = np.where(np.arange(n) % 2 == 0, 5.0, 25.0)
+    pos = nel.AnalogSignalArray(data=x[None], timestamps=t, fs=FS)
+    on_samples = t[::7] + 0.0
+    midway = t[:-1][::5] + 0.5 / FS
+    st = nel.SpikeTrainArray(timestamps=[np.sort(np.r_[on_samples, midway])], fs=20000)
+    return pos, st, on_samples, midway
+
+
+def test_spikes_without_sampled_dwell_are_dropped():
+    pos, st, on_samples, _ = _jump_session()
+    kw = dict(speed_thres=0, s_binsize=10, dim_minmax=[[0, 30]], smooth_method="adaptive",
+              adaptive_alpha=1)
+    sm = SpatialMap(pos, st, **kw)
+    occ = sm.tc.occupancy
+    assert occ[1] == 0
+    only_sampled = SpatialMap(pos, nel.SpikeTrainArray(timestamps=[on_samples], fs=20000), **kw)
+    np.testing.assert_allclose(sm.tc.ratemap, only_sampled.tc.ratemap)
+    assert sm.tc.ratemap[0, 1] == 0
+
+
+def test_interpolated_dwell_keeps_spikes_with_their_path_dwell():
+    pos, st, on_samples, midway = _jump_session()
+    sm = SpatialMap(pos, st, speed_thres=0, s_binsize=10, dim_minmax=[[0, 30]],
+                    smooth_method="adaptive", adaptive_alpha=1, interpolate_dwell=True)
+    occ = sm.tc.occupancy
+    assert occ[1] > 0
+    # alpha=1 stops every bin at radius 1, which pools the bin and its neighbours
+    counts, _ = np.histogram(np.r_[np.interp(np.r_[on_samples, midway], pos.abscissa_vals,
+                                             pos.data[0])], bins=[0, 10, 20, 30])
+    assert counts[1] == midway.size
+    expected = adaptive_smooth(counts.astype(float), occ, alpha=1)
+    np.testing.assert_allclose(sm.tc.ratemap[0], expected, rtol=1e-9)
+
+
+def test_nan_fallback_rejected_early(data2d):
+    _, _, pos_asa, st = data2d
+    with pytest.raises(ValueError, match="adaptive_smooth"):
+        SpatialMap(pos_asa, st, speed_thres=0, smooth_method="adaptive", adaptive_fallback="nan")
+
+
+def test_background_rate_floors_visited_bins_only(data2d):
+    _, _, pos_asa, st = data2d
+    kw = dict(speed_thres=0, s_binsize=5, dim_minmax=[[0, 120], [0, 120]],
+              smooth_method="adaptive", adaptive_alpha=1e5)  # most bins fail
+    plain = SpatialMap(pos_asa, st, **kw)
+    floored = SpatialMap(pos_asa, st, minbgrate=0.5, **kw)
+    occ = floored.tc.occupancy
+    assert (occ == 0).any()
+    # unvisited bins stay 0
+    assert np.all(floored.tc.ratemap[:, occ == 0] == 0)
+    # visited bins, including those that failed the criterion (0), get the floor
+    failed = (plain.tc.ratemap == 0) & (occ > 0)
+    assert failed.any()
+    assert np.all(floored.tc.ratemap[failed] == 0.5)
+    np.testing.assert_allclose(floored.tc.ratemap[:, occ > 0],
+                               np.maximum(plain.tc.ratemap[:, occ > 0], 0.5))
+
+
+def test_single_bin_map(data2d):
+    _, _, pos_asa, st = data2d
+    sm = SpatialMap(pos_asa, st, speed_thres=0, s_binsize=200, dim_minmax=[[0, 100], [0, 100]],
+                    smooth_method="adaptive", adaptive_alpha=1)
+    assert sm.tc.ratemap.shape == (4, 1, 1)
+    rates = [s.size / sm.tc.occupancy.sum() for s in sm.st_run.data]
+    np.testing.assert_allclose(sm.tc.ratemap[:, 0, 0], rates, rtol=1e-9)

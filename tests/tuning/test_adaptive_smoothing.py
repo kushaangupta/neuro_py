@@ -18,39 +18,42 @@ def _assert_same(a, b, rtol=1e-12, atol=1e-12):
 
 
 def brute_force(spk, occ, alpha, max_radius=None, fallback="zero", circular=False):
-    """Deliberately simple reference: loop over bins and radii, sum over disks."""
-    spk = np.asarray(spk, float)
+    """Deliberately simple reference: loop over bins and radii, sum over disks.
+
+    A bin is in the disk of radius r if its distance from the centre bin,
+    measured the short way round along circular axes, is at most r. Each bin
+    is counted once.
+    """
     occ = np.asarray(occ, float)
+    spk = np.asarray(spk, float)
     shape = occ.shape
     if max_radius is None:
-        max_radius = max(shape) / 2
+        max_radius = max(max(shape) / 2, 1)
     n_radii = int(np.floor(max_radius))
     circ = [circular] * occ.ndim if np.isscalar(circular) else list(circular)
     rate = np.full(shape, np.nan)
     radius = np.full(shape, np.nan)
     if spk.sum() == 0:
         return np.where(occ > 0, 0.0, np.nan), radius
-    rng = range(-n_radii, n_radii + 1)
-    for idx in itertools.product(*[range(n) for n in shape]):
+    bins = list(itertools.product(*[range(n) for n in shape]))
+
+    def dist2(a, b):
+        total = 0
+        for ax, (i, j) in enumerate(zip(a, b)):
+            d = abs(i - j)
+            if circ[ax]:
+                d = min(d, shape[ax] - d)
+            total += d * d
+        return total
+
+    for idx in bins:
         if occ[idx] <= 0:
             continue
         passed = False
         for r in range(1, n_radii + 1):
-            s = n = 0.0
-            for off in itertools.product(*[rng] * occ.ndim):
-                if sum(o * o for o in off) > r * r:
-                    continue
-                j = []
-                for ax, (i, o) in enumerate(zip(idx, off)):
-                    jj = i + o
-                    if circ[ax]:
-                        jj %= shape[ax]
-                    elif jj < 0 or jj >= shape[ax]:
-                        break
-                    j.append(jj)
-                else:
-                    s += spk[tuple(j)]
-                    n += occ[tuple(j)]
+            inside = [j for j in bins if dist2(idx, j) <= r * r]
+            s = sum(spk[j] for j in inside)
+            n = sum(occ[j] for j in inside)
             if s > 0 and n > 0 and alpha / (np.sqrt(s) * n) <= r:
                 rate[idx], radius[idx], passed = s / n, r, True
                 break
@@ -124,7 +127,84 @@ def test_max_radius_argument():
         _assert_same(out[u], brute_force(spk[u], occ, 50, max_radius=2.5, fallback="nan")[0])
 
 
+def test_matches_brute_force_with_wide_disks_on_small_circles():
+    # Disks reach past half of each circular axis, where offsets wrap onto
+    # bins already counted; mix circular and non-circular axes.
+    rng = np.random.default_rng(11)
+    for shape, circular in [((4,), True), ((5,), True), ((6, 4), (False, True)),
+                            ((3, 5, 4), (True, False, True))]:
+        occ = rng.uniform(0.2, 1.0, size=shape)
+        spk = rng.poisson(0.5 * occ, size=(2,) + shape)
+        res = adaptive_smooth(spk, occ, alpha=1e4, max_radius=6, fallback="max_radius",
+                              circular=circular, return_details=True)
+        for u in range(2):
+            rate, radius = brute_force(spk[u], occ, 1e4, max_radius=6,
+                                       fallback="max_radius", circular=circular)
+            _assert_same(res.rate[u], rate)
+            _assert_same(res.radius[u], radius)
+
+
 # --------------------------------------------------------------- behaviour
+def test_circular_disk_counts_each_bin_once():
+    # four bins on a ring: the radius-2 disk around bin 0 covers every bin once
+    spk = np.array([0.0, 0.0, 10.0, 0.0])
+    rate = adaptive_smooth(spk, np.ones(4), alpha=1e9, max_radius=2,
+                           fallback="max_radius", circular=True)
+    assert rate[0] == pytest.approx(2.5)
+
+
+def test_spikes_in_unvisited_bins_are_pooled_as_in_scanpix():
+    # the standalone function pools supplied counts; SpatialMap removes them
+    rate = adaptive_smooth(np.array([0.0, 4.0, 0.0]), np.array([0.1, 0.0, 0.1]), alpha=0.1)
+    np.testing.assert_array_equal(rate, [40.0, np.nan, 40.0])
+
+
+@pytest.mark.parametrize("circular", [True, False])
+def test_radius_keeps_growing_after_disk_covers_map(circular):
+    # After radius 2 the disk holds every bin (10 spikes, 4 s), so the rate is
+    # fixed, but the criterion alpha / (sqrt(10) * 4) <= r first holds at r = 5.
+    spk = np.array([0.0, 0.0, 10.0, 0.0])
+    alpha = 5 * 4 * np.sqrt(10.0) - 1e-9
+    res = adaptive_smooth(spk, np.ones(4), alpha=alpha, max_radius=6,
+                          circular=circular, return_details=True)
+    np.testing.assert_allclose(res.rate, 2.5)
+    np.testing.assert_array_equal(res.radius, 5)
+    rate, radius = brute_force(spk, np.ones(4), alpha, max_radius=6, circular=circular)
+    _assert_same(res.rate, rate)
+    _assert_same(res.radius, radius)
+
+
+def test_single_bin_uses_radius_one():
+    # the default radius of a one-bin map is 1, not 0
+    assert adaptive_smooth(np.array([5.0]), np.array([2.0]), alpha=1) == pytest.approx(2.5)
+    out = adaptive_smooth(np.array([[5.0]]), np.array([[2.0]]), alpha=1, circular=True)
+    assert out == pytest.approx(2.5)
+    assert adaptive_smooth(np.array([5.0]), np.array([2.0])) == 0  # fails at alpha=200
+
+
+def test_offsets_bounded_by_map_size():
+    from neuro_py.tuning.smoothing import _disk_offsets
+
+    offsets, cut = _disk_offsets((400, 20, 10), (False, False, False), 200)
+    i, j, k = np.meshgrid(np.arange(-200, 201), np.arange(-19, 20), np.arange(-9, 10),
+                          indexing="ij")
+    assert offsets.shape[0] == np.count_nonzero(i**2 + j**2 + k**2 <= 200**2)
+    assert offsets.shape[0] < 300_000  # vs 64 million for the unbounded cube
+    assert cut[-1] == offsets.shape[0]
+    # a circle of n bins has exactly n distinct offsets
+    for n in (4, 5):
+        offsets, _ = _disk_offsets((1, 1, n), (False, False, True), 10)
+        assert sorted(offsets[:, 2] % n) == list(range(n))
+
+
+def test_huge_disk_is_refused_before_allocating():
+    from neuro_py.tuning.smoothing import _disk_offsets
+
+    # a 1001-cube of candidates (10^9): the size check runs before any array
+    with pytest.raises(ValueError, match="candidate offsets"):
+        _disk_offsets((1000, 1000, 1000), (False, False, False), 500)
+
+
 def test_single_map_and_stack_consistent():
     spk, occ = _random_maps((10, 10), seed=1)
     stacked = adaptive_smooth(spk, occ)

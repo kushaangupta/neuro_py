@@ -185,7 +185,9 @@ def test_uniform_rate_recovered():
         (dict(fs=FS, bin_size=5, fallback="bad"), "fallback"),
         (dict(fs=FS), "exactly one"),
         (dict(fs=FS, bin_size=5, edges=[np.arange(3.0)] * 2), "exactly one"),
-        (dict(fs=FS, edges=[np.array([0, 1, 3.0])] * 2), "same positive width"),
+        (dict(fs=FS, edges=[np.array([0, 1, 3.0])] * 2), "same width"),
+        (dict(fs=FS, edges=[np.array([0, 1e-9, 1e-9])] * 2), "strictly increasing"),
+        (dict(fs=FS, edges=[np.array([0, np.inf, np.inf])] * 2), "finite"),
         (dict(fs=FS, edges=[np.arange(5.0)]), "one 1D array"),
         (dict(fs=FS, bin_size=5, max_radius=0.5), "max_radius"),
     ],
@@ -204,3 +206,21 @@ def test_shape_errors(session2d):
         adaptive_smooth_from_samples(pos, [s[:, :1] for s in spikes], fs=FS, bin_size=5)
     with pytest.raises(ValueError, match="no valid"):
         adaptive_smooth_from_samples(np.full((10, 2), np.nan), spikes, fs=FS, bin_size=5)
+
+
+def test_chunked_matches_reference(session2d, monkeypatch):
+    import neuro_py.tuning.smoothing as smoothing
+
+    pos, spikes = session2d
+    whole = adaptive_smooth_from_samples(pos, spikes, fs=FS, bin_size=5, alpha=200)
+    # force chunks of a few bin centres, including a short last chunk
+    n_radii = max(whole.rate.shape[1:])  # default radius: the largest bin count
+    monkeypatch.setattr(smoothing, "_SAMPLE_CHUNK_BYTES",
+                        7 * smoothing._SAMPLE_BYTES_PER_ELEMENT * n_radii)
+    chunked = adaptive_smooth_from_samples(pos, spikes, fs=FS, bin_size=5, alpha=200)
+    for u, spk in enumerate(spikes):
+        ref, pdf = bnt_reference(pos, spk, 5, 1 / FS, 200 * FS)
+        _assert_same(chunked.rate[u], ref)
+        np.testing.assert_allclose(chunked.occupancy[u], pdf, rtol=1e-12)
+    for a, b in zip(chunked[2:], whole[2:]):
+        _assert_same(a, b)
