@@ -58,16 +58,26 @@ def _constant_maps(tc: Any) -> NDArray[np.bool_]:
     return np.all(rate == rate[:, :1], axis=1)
 
 
+def _unit_ids_of(tc: Any) -> List[Any]:
+    """A tuning curve's unit IDs as a list.
+
+    nelpy stores a scalar ID on the single-unit curves it yields while
+    iterating, and its ``unit_ids`` property then fails.
+    """
+    ids = tc._unit_ids if hasattr(tc, "_unit_ids") else tc.unit_ids
+    return np.atleast_1d(ids).tolist()
+
+
 def _mark_silent_units(tc: Any, silent: NDArray[np.bool_]) -> None:
     """Record which units had no spikes in their map, by unit ID."""
-    ids = np.atleast_1d(tc.unit_ids)
+    ids = np.array(_unit_ids_of(tc))
     setattr(tc, "_silent_unit_ids", tuple(ids[silent].tolist()))
 
 
 def _silent_units(tc: Any) -> NDArray[np.bool_]:
     """Units recorded by ``_mark_silent_units``, in ``tc``'s current order."""
     ids = getattr(tc, "_silent_unit_ids", ())
-    return np.isin(np.atleast_1d(tc.unit_ids), ids)
+    return np.isin(_unit_ids_of(tc), ids)
 
 
 def _uninformative_maps(tc: Any) -> NDArray[np.bool_]:
@@ -389,7 +399,8 @@ def _attach_cv_result(tc: Any, result: Optional[KernelBandwidthCVResult]) -> Non
     Rows are keyed by unit ID, so `cv_result_of` stays right after nelpy
     selects or reorders the curve's units.
     """
-    attached = None if result is None else (tuple(tc.unit_ids), result)
+    ids = tuple(_unit_ids_of(tc))
+    attached = None if result is None else (ids, result)
     setattr(tc, "_cv_result_by_unit", attached)
 
 
@@ -405,7 +416,7 @@ def cv_result_of(tc: Any) -> Optional[KernelBandwidthCVResult]:
     ids, result = attached
     row = {unit: i for i, unit in enumerate(ids)}
     try:
-        rows = [row[unit] for unit in tc.unit_ids]
+        rows = [row[unit] for unit in _unit_ids_of(tc)]
     except KeyError:
         return None
     return KernelBandwidthCVResult(
@@ -2051,11 +2062,11 @@ class SpatialMap(NDimensionalBinner):
                 fs=pos_run.fs,
             )
             if dim == 1:
-                tc, _ = self.map_1d(shuffled_pos)
+                tc, _ = mapper.map_1d(shuffled_pos)
             elif dim == 2:
-                tc, _ = self.map_2d(shuffled_pos)
+                tc, _ = mapper.map_2d(shuffled_pos)
             else:
-                tc, _ = self.map_nd(shuffled_pos)
+                tc, _ = mapper.map_nd(shuffled_pos)
             return _spatial_information(tc)
 
         # Restrict position data to running epochs before creating shuffles so
@@ -2072,9 +2083,15 @@ class SpatialMap(NDimensionalBinner):
         # (avoid nested numba threading inside joblib workers). Cross-validated
         # kernel maps choose their widths again for every shuffle, unless
         # cv_shuffle="fixed" asks to reuse the observed widths.
-        self._adaptive_parallel = not self.parallel_shuff
+        # Shuffled maps are built from the spike trains of the stored map's
+        # units, in its order, so observed and shuffled values (and reused
+        # widths) belong to the same neurons even after the map's units were
+        # selected or reordered.
+        mapper = copy.copy(self)
+        mapper.st = self._spike_train_for_map()
+        mapper._adaptive_parallel = not self.parallel_shuff
         if self.cv_shuffle == "fixed":
-            self._cv_sigma_fixed = self.cv_sigma
+            mapper._cv_sigma_fixed = self.cv_sigma
         try:
             if self.parallel_shuff:
                 num_cores = min(multiprocessing.cpu_count(), len(pos_data_shuff))
@@ -2090,8 +2107,8 @@ class SpatialMap(NDimensionalBinner):
                     for shuffled_pos in pos_data_shuff
                 ]
         finally:
-            self._adaptive_parallel = True
-            self._cv_sigma_fixed = None
+            mapper._adaptive_parallel = True
+            mapper._cv_sigma_fixed = None
 
         # calculate p values for the obs vs null
         _, pvalues, zscores = get_significant_events(
@@ -2104,8 +2121,7 @@ class SpatialMap(NDimensionalBinner):
         zscores = np.asarray(zscores, dtype=float)
         pvalues[uninformative] = 1.0
         zscores[uninformative] = np.nan
-        self.spatial_information_pvalues = pvalues
-        self.spatial_information_zscore = zscores
+        self._store_unit_stats(pvalues=pvalues, zscores=zscores)
 
         return self.spatial_information_pvalues
 
@@ -2316,11 +2332,74 @@ class SpatialMap(NDimensionalBinner):
             {"firingRateMap": firingRateMap},
         )
 
+    def _spike_train_for_map(self) -> Any:
+        """The spike trains of the stored map's units, in the map's order."""
+        map_ids = _unit_ids_of(self.tc)
+        st_ids = list(self.st.unit_ids)
+        if map_ids == st_ids:
+            return self.st
+        missing = [u for u in map_ids if u not in st_ids]
+        if missing:
+            raise ValueError(
+                f"units {missing} of the stored map are not in the spike train, "
+                "so the map and the spike train no longer describe the same units"
+            )
+        return self.st._unit_subset(map_ids)
+
+    def _store_unit_stats(self, **stats: NDArray[Any]) -> None:
+        """Store per-unit results keyed by unit ID (see `_unit_stat`)."""
+        ids = tuple(_unit_ids_of(self.tc))
+        self._unit_stats = {name: (ids, np.asarray(v)) for name, v in stats.items()}
+
+    def _unit_stat(self, name: str, legacy: str) -> NDArray[Any]:
+        """A stored per-unit result in the map's current unit order.
+
+        Units added since it was computed get NaN.
+        """
+        stats = self.__dict__.get("_unit_stats", {})
+        if name not in stats:
+            if legacy in self.__dict__:  # maps pickled by older versions
+                return self.__dict__[legacy]
+            raise AttributeError(f"{legacy} is computed by shuffle_spatial_information")
+        ids, values = stats[name]
+        row = {unit: i for i, unit in enumerate(ids)}
+        out = np.full(len(_unit_ids_of(self.tc)), np.nan)
+        for j, unit in enumerate(_unit_ids_of(self.tc)):
+            if unit in row:
+                out[j] = values[row[unit]]
+        return out
+
+    @property
+    def spatial_information_pvalues(self) -> NDArray[Any]:
+        """Shuffle p-values of spatial information, in the map's unit order."""
+        return self._unit_stat("pvalues", "spatial_information_pvalues")
+
+    @property
+    def spatial_information_zscore(self) -> NDArray[Any]:
+        """Shuffle z-scores of spatial information, in the map's unit order."""
+        return self._unit_stat("zscores", "spatial_information_zscore")
+
     def _unit_subset(self, unit_list):
+        """Copy with only the units in ``unit_list`` (unit IDs), in that order."""
+        unit_list = list(np.atleast_1d(unit_list).tolist())
+        ids = _unit_ids_of(self.tc)
+        missing = [u for u in unit_list if u not in ids]
+        if missing:
+            raise ValueError(f"units {missing} are not in the map")
         newtuningcurve = copy.copy(self)
         newtuningcurve.st = newtuningcurve.st._unit_subset(unit_list)
         newtuningcurve.st_run = newtuningcurve.st_run._unit_subset(unit_list)
-        newtuningcurve.tc = self.tc._unit_subset(unit_list)
+        rows = [ids.index(u) for u in unit_list]
+        if hasattr(self.tc, "_unit_subset"):
+            tc = self.tc._unit_subset(unit_list)
+        else:  # nelpy's 2D and ND curves select units by position
+            tc = self.tc[rows]
+        # per-unit results of find_fields, stored on the curve
+        for name in ("field_width", "field_peak_rate", "field_mask"):
+            values = getattr(self.tc, name, None)
+            if values is not None and len(values) == len(ids):
+                setattr(tc, name, np.asarray(values)[rows])
+        newtuningcurve.tc = tc
         return newtuningcurve
 
     @property

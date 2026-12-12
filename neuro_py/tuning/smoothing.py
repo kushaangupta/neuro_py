@@ -1034,7 +1034,8 @@ def kernel_bandwidth_cv(
 
     At least two folds need dwell time, so that every held-out fold has
     training data; otherwise every width scores the same and a ValueError is
-    raised (unless no unit has spikes). Units without spikes get a NaN width.
+    raised (unless no unit has spikes). Units without spikes get a NaN width;
+    a unit with spikes whose scores are not finite raises FloatingPointError.
     Spike counts and occupancy must be non-negative and finite.
 
     References
@@ -1114,7 +1115,14 @@ def kernel_bandwidth_cv(
             score[:, i] += np.sum((lam * o - test_counts) ** 2 / o, axis=1)
     score /= max(total_occ.sum(), np.finfo(float).tiny)
 
+    silent = total_counts.reshape(n_units, -1).sum(axis=1) == 0
+    failed = ~silent & ~np.isfinite(score).all(axis=1)
+    if failed.any():
+        raise FloatingPointError(
+            f"cross-validation scores of units {np.flatnonzero(failed).tolist()} "
+            "are not finite (the counts or occupancy overflow in float64); "
+            "rescale them"
+        )
     sigma = cand[np.argmin(score, axis=1)]
-    sigma[total_counts.reshape(n_units, -1).sum(axis=1) == 0] = np.nan
-    sigma[~np.isfinite(score).all(axis=1)] = np.nan
+    sigma[silent] = np.nan
     return KernelBandwidthCVResult(sigma, cand, score)

@@ -597,3 +597,75 @@ def test_cv_with_one_width_matches_counts_first_gaussian(n_dims, interpolate_dwe
                     smooth_before_division=True, **kw)
     np.testing.assert_array_equal(cv.cv_sigma[:2], 6.0)
     np.testing.assert_allclose(cv.tc.ratemap, gauss.tc.ratemap, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize("cv_shuffle", ["fixed", "refit"])
+def test_reordering_the_curve_in_place_keeps_shuffles_with_their_neuron(cv_shuffle):
+    _, _, pos_asa, st = _data(1, n=3000)
+    st = _with_unit_ids(st, [42, 7, 103])
+    sm = _cv_map(pos_asa, st, cv_sigmas=[1.0, 5.0, 20.0], s_binsize=10,
+                 cv_shuffle=cv_shuffle, n_shuff=30, parallel_shuff=False)
+    np.random.seed(3)
+    p = sm.shuffle_spatial_information()
+    z = sm.spatial_information_zscore
+    sm.tc.reorder_units_by_ids([7, 42, 103], inplace=True)
+    # stored results follow the curve's new order
+    np.testing.assert_array_equal(sm.spatial_information_pvalues, p[[1, 0, 2]])
+    np.testing.assert_array_equal(sm.spatial_information_zscore, z[[1, 0, 2]])
+    np.random.seed(3)
+    np.testing.assert_array_equal(sm.shuffle_spatial_information(), p[[1, 0, 2]])
+
+
+@pytest.mark.parametrize("n_dims", [1, 2, 3])
+def test_unit_selection_keeps_every_per_unit_result(n_dims):
+    _, _, pos_asa, st = _data(n_dims, n=3000)
+    st = _with_unit_ids(st, [42, 7, 103])
+    sm = _cv_map(pos_asa, st, s_binsize=10, dim_minmax=[[0, 100]] * n_dims,
+                 n_shuff=20, parallel_shuff=False)
+    np.random.seed(1)
+    p = sm.shuffle_spatial_information()
+    sub = sm._unit_subset([103, 42])
+    assert list(sub.tc.unit_ids) == [103, 42]
+    assert list(sub.st.unit_ids) == [103, 42]
+    np.testing.assert_array_equal(sub.tc.ratemap, sm.tc.ratemap[[2, 0]])
+    np.testing.assert_array_equal(sub.cv_sigma, sm.cv_sigma[[2, 0]])
+    np.testing.assert_array_equal(sub.spatial_information_pvalues, p[[2, 0]])
+    np.testing.assert_array_equal(
+        sub.spatial_information_zscore, sm.spatial_information_zscore[[2, 0]]
+    )
+    np.random.seed(1)
+    np.testing.assert_array_equal(sub.shuffle_spatial_information(), p[[2, 0]])
+    with pytest.raises(ValueError, match="not in the map"):
+        sm._unit_subset([5])
+
+
+def test_unit_selection_keeps_field_results():
+    _, _, pos_asa, st = _data(1, n=3000)
+    sm = _cv_map(pos_asa, st, s_binsize=2, place_field_min_size=4)
+    sm.find_fields()
+    assert len(sm.tc.field_width) == 3
+    sub = sm._unit_subset([2])
+    np.testing.assert_array_equal(sub.tc.field_width, sm.tc.field_width[[1]])
+    np.testing.assert_array_equal(sub.tc.field_mask, sm.tc.field_mask[[1]])
+
+
+@pytest.mark.parametrize("n_dims", [1, 2])
+def test_cv_results_while_iterating_units(n_dims):
+    _, _, pos_asa, st = _data(n_dims, n=3000)
+    sm = _cv_map(pos_asa, st, s_binsize=10, dim_minmax=[[0, 100]] * n_dims)
+    sigma = [maps.cv_result_of(tc).sigma for tc in sm]
+    np.testing.assert_array_equal(np.concatenate(sigma), sm.cv_sigma)
+
+
+def test_shuffles_refuse_a_map_whose_units_left_the_spike_train():
+    _, _, pos_asa, st = _data(1, n=3000)
+    sm = _cv_map(pos_asa, st, s_binsize=10, n_shuff=5, parallel_shuff=False)
+    sm.st = _with_unit_ids(st, [11, 12, 13])
+    with pytest.raises(ValueError, match="not in the spike train"):
+        sm.shuffle_spatial_information()
+
+
+def test_cv_raises_when_scores_overflow():
+    counts = np.array([[[1e200, 0.0]], [[0.0, 1e200]]])
+    with pytest.raises(FloatingPointError, match="not finite"):
+        kernel_bandwidth_cv(counts, [[1, 1], [1, 1]], candidates=[0.5, 1])
