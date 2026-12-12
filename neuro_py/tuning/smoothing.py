@@ -4,6 +4,10 @@ Adaptive smoothing (Skaggs et al., 1996), either of binned spike-count and
 occupancy maps (``adaptive_smooth``) or directly from position samples and spike
 positions as in the Behavioural Neurology Toolbox (BNT,
 ``+analyses/mapAdaptiveSmoothing.m``; ``adaptive_smooth_from_samples``).
+
+Kernel rate maps (Gaussian-smoothed spike counts divided by smoothed occupancy,
+``kernel_ratemap``) with a smoothing width chosen per unit by cross-validation
+(``kernel_bandwidth_cv``).
 """
 
 import math
@@ -25,6 +29,9 @@ __all__ = [
     "AdaptiveSmoothResult",
     "adaptive_smooth_from_samples",
     "SampleAdaptiveSmoothResult",
+    "kernel_ratemap",
+    "kernel_bandwidth_cv",
+    "KernelBandwidthCVResult",
 ]
 
 _FALLBACKS = {"zero": 0, "nan": 1, "max_radius": 2}
@@ -820,3 +827,302 @@ def adaptive_smooth_from_samples(
         outs = [a[0] for a in outs]
     rate, radius, spk_out, occ_out = outs
     return SampleAdaptiveSmoothResult(rate, grid, radius, spk_out, occ_out)
+
+
+class KernelBandwidthCVResult(NamedTuple):
+    """Output of `kernel_bandwidth_cv`.
+
+    Attributes
+    ----------
+    sigma : np.ndarray
+        Selected Gaussian width per unit, in position units. NaN for units
+        without spikes.
+    candidates : np.ndarray
+        Widths that were compared, in position units.
+    score : np.ndarray
+        Cross-validated squared error of each unit's rate map for each
+        candidate width, shape ``(n_units, n_candidates)``, in Hz² when
+        occupancy is in seconds. Its expectation is the occupancy-weighted mean
+        squared error of the map plus a constant that does not depend on the
+        width, so differences between candidates are meaningful but absolute
+        values are not.
+    """
+
+    sigma: NDArray[Any]
+    candidates: NDArray[Any]
+    score: NDArray[Any]
+
+
+def _bin_sizes(bin_size: Union[float, ArrayLike], n_dims: int) -> NDArray[Any]:
+    sizes = np.broadcast_to(np.asarray(bin_size, dtype=np.float64), (n_dims,)).copy()
+    if not np.all(np.isfinite(sizes) & (sizes > 0)):
+        raise ValueError("bin_size must be positive and finite")
+    return sizes
+
+
+def _smoothed_counts_and_occupancy(
+    counts: NDArray[Any],
+    occupancy: NDArray[Any],
+    sigma_bins: NDArray[Any],
+    mode: str,
+    truncate: float,
+) -> Tuple[NDArray[Any], NDArray[Any]]:
+    """Gaussian-smooth (n_units, *shape) counts and (*shape) occupancy."""
+    from scipy.ndimage import gaussian_filter
+
+    if not np.any(sigma_bins > 0):
+        return counts, occupancy
+    occ = gaussian_filter(occupancy, sigma=tuple(sigma_bins), mode=mode, truncate=truncate)
+    spk = gaussian_filter(
+        counts, sigma=(0, *sigma_bins), mode=mode, truncate=truncate
+    )
+    return spk, occ
+
+
+def _check_counts_and_occupancy(
+    counts: NDArray[Any], occ: NDArray[Any], counts_name: str, occ_name: str
+) -> None:
+    """Spike counts and dwell times must be non-negative and finite."""
+    if not np.all(np.isfinite(occ)) or np.any(occ < 0):
+        raise ValueError(f"{occ_name} must be non-negative and finite")
+    if not np.all(np.isfinite(counts)) or np.any(counts < 0):
+        raise ValueError(f"{counts_name} must be non-negative and finite")
+
+
+def kernel_ratemap(
+    spike_counts: ArrayLike,
+    occupancy: ArrayLike,
+    sigma: Union[float, ArrayLike],
+    bin_size: Union[float, ArrayLike] = 1.0,
+    mode: str = "reflect",
+    truncate: float = 4.0,
+) -> NDArray[Any]:
+    """Rate map from Gaussian-smoothed spike counts divided by smoothed occupancy.
+
+    This is the kernel (Nadaraya-Watson) estimate of firing rate as a function
+    of position: each bin's rate is a Gaussian-weighted sum of nearby spikes
+    divided by the same Gaussian-weighted sum of nearby dwell time. Because the
+    numerator and denominator lose the same kernel mass at the edges of the
+    explored area, no edge correction is needed.
+
+    Parameters
+    ----------
+    spike_counts : array_like
+        Spike counts per bin, shape ``(n_units, *shape)`` or ``shape`` for one
+        unit. Counts in bins without occupancy are ignored.
+    occupancy : array_like
+        Dwell time per bin (seconds for rates in Hz), shape ``shape``.
+    sigma : float or array_like
+        Gaussian width in position units, one value for all units or one per
+        unit (e.g. ``kernel_bandwidth_cv(...).sigma``). Zero or NaN means no
+        smoothing.
+    bin_size : float or array_like, optional
+        Bin size in position units, one value or one per dimension. Default 1,
+        i.e. ``sigma`` in bins.
+    mode : str, optional
+        Boundary mode of `scipy.ndimage.gaussian_filter`. Default "reflect".
+    truncate : float, optional
+        Truncate the kernel at this many standard deviations. Default 4.
+
+    Returns
+    -------
+    np.ndarray
+        Firing rate with the shape of ``spike_counts``. Zero where no dwell
+        time lies within the kernel's reach.
+
+    Examples
+    --------
+    >>> counts = np.array([[0, 2, 0], [0, 4, 0]])
+    >>> occupancy = np.array([1.0, 1.0, 1.0])
+    >>> kernel_ratemap(counts, occupancy, sigma=0).tolist()
+    [[0.0, 2.0, 0.0], [0.0, 4.0, 0.0]]
+    """
+    occ = np.asarray(occupancy, dtype=np.float64)
+    counts = np.asarray(spike_counts, dtype=np.float64)
+    _check_counts_and_occupancy(counts, occ, "spike_counts", "occupancy")
+    single = counts.ndim == occ.ndim
+    if single:
+        counts = counts[None]
+    if counts.shape[1:] != occ.shape:
+        raise ValueError(
+            "spike_counts must have shape (n_units, *occupancy.shape) or occupancy.shape"
+        )
+    sizes = _bin_sizes(bin_size, occ.ndim)
+    sig = np.broadcast_to(np.asarray(sigma, dtype=np.float64), (counts.shape[0],))
+    if np.any(sig < 0) or np.any(np.isinf(sig)):
+        raise ValueError("sigma must be non-negative and finite (or NaN)")
+    sig = np.where(np.isnan(sig), 0.0, sig)
+
+    counts = np.where(occ > 0, counts, 0.0)
+    rate = np.zeros_like(counts)
+    for value in np.unique(sig):
+        units = sig == value
+        spk, den = _smoothed_counts_and_occupancy(
+            counts[units], occ, value / sizes, mode, truncate
+        )
+        rate[units] = np.divide(
+            spk, den, out=np.zeros_like(spk), where=np.broadcast_to(den > 0, spk.shape)
+        )
+    return rate[0] if single else rate
+
+
+def kernel_bandwidth_cv(
+    fold_spike_counts: ArrayLike,
+    fold_occupancy: ArrayLike,
+    bin_size: Union[float, ArrayLike] = 1.0,
+    candidates: Optional[ArrayLike] = None,
+    mode: str = "reflect",
+    truncate: float = 4.0,
+) -> KernelBandwidthCVResult:
+    """Choose each unit's smoothing width for `kernel_ratemap` by cross-validation.
+
+    The recording is split into folds, ideally contiguous blocks of time. For
+    each fold, a rate map is built from the other folds and compared with the
+    held-out spikes. The score for a width is
+
+    .. math:: \\frac{1}{T} \\sum_{k} \\sum_{b} \\frac{(\\hat\\lambda_{-k,b}\\, o_{k,b} - n_{k,b})^2}{o_{k,b}},
+
+    summed over bins ``b`` with held-out occupancy ``o_{k,b} > 0``, where
+    ``n_{k,b}`` is the held-out spike count, ``\\hat\\lambda_{-k}`` the map
+    from the other folds and ``T`` the total occupancy. If held-out spikes are
+    Poisson given position, its expectation is the occupancy-weighted squared
+    error of the map plus a constant, so the lowest score estimates the width
+    with the most accurate map. This is the spatial analogue of choosing a
+    kernel width for a spike train by minimizing an estimate of the integrated
+    squared error (Shimazaki & Shinomoto, 2010), with held-out data in place of
+    their closed-form estimate, which assumes uniform sampling.
+
+    Parameters
+    ----------
+    fold_spike_counts : array_like
+        Spike counts per fold, shape ``(n_folds, n_units, *shape)``.
+    fold_occupancy : array_like
+        Dwell time per fold, shape ``(n_folds, *shape)``.
+    bin_size : float or array_like, optional
+        Bin size in position units, one value or one per dimension. Default 1.
+    candidates : array_like, optional
+        Widths to compare, in position units. By default 30 log-spaced values
+        from half the smallest bin size to the largest extent of the map.
+    mode : str, optional
+        Boundary mode of `scipy.ndimage.gaussian_filter`. Default "reflect".
+    truncate : float, optional
+        Truncate the kernel at this many standard deviations. Default 4.
+
+    Returns
+    -------
+    KernelBandwidthCVResult
+        Selected widths, candidates and scores.
+
+    Notes
+    -----
+    Folds made of contiguous blocks of time keep slow changes in firing and
+    correlated position samples on one side of the split; randomly assigned
+    samples would make the held-out data too similar to the training data and
+    favor too little smoothing.
+
+    Each training map is ``kernel_ratemap`` of the counts and dwell time summed
+    over the training folds: counts are kept in bins where the training folds
+    together have dwell time, even if the fold the spikes came from has none
+    there, as for the final map. Two cases differ from ``kernel_ratemap``:
+
+    - Where the smoothed training dwell time is zero (no training dwell within
+      reach of a held-out bin), the prediction is the unit's mean training
+      rate, where ``kernel_ratemap`` would give 0.
+    - Held-out bins without dwell time contribute nothing to the score, even
+      if they hold spikes (for example a spike placed by interpolating
+      between position samples).
+
+    At least two folds need dwell time, so that every held-out fold has
+    training data; otherwise every width scores the same and a ValueError is
+    raised (unless no unit has spikes). Units without spikes get a NaN width;
+    a unit with spikes whose scores are not finite raises FloatingPointError.
+    Spike counts and occupancy must be non-negative and finite.
+
+    References
+    ----------
+    Shimazaki H, Shinomoto S (2010). Kernel bandwidth optimization in spike
+    rate estimation. J Comput Neurosci 29:171-182.
+
+    Examples
+    --------
+    >>> rng = np.random.default_rng(0)
+    >>> x = np.arange(50)
+    >>> rate = np.stack([np.full(50, 3.0), 0.2 + 20 * np.exp(-((x - 25) ** 2) / 8)])
+    >>> occ = np.ones((10, 50))  # 10 folds, 50 bins, 1 s each
+    >>> counts = rng.poisson(rate * occ[:, None])  # (10 folds, 2 units, 50 bins)
+    >>> sigma = kernel_bandwidth_cv(counts, occ).sigma
+    >>> bool(sigma[0] > 10), bool(sigma[1] < 2)  # flat: wide; narrow field: thin
+    (True, True)
+    """
+    occ = np.asarray(fold_occupancy, dtype=np.float64)
+    counts = np.asarray(fold_spike_counts, dtype=np.float64)
+    if occ.ndim < 2 or counts.ndim != occ.ndim + 1:
+        raise ValueError(
+            "fold_spike_counts must have shape (n_folds, n_units, *shape) and "
+            "fold_occupancy shape (n_folds, *shape)"
+        )
+    if counts.shape[0] != occ.shape[0] or counts.shape[2:] != occ.shape[1:]:
+        raise ValueError("fold_spike_counts and fold_occupancy shapes do not match")
+    n_folds, n_units = counts.shape[:2]
+    if n_folds < 2:
+        raise ValueError("kernel_bandwidth_cv needs at least 2 folds")
+    _check_counts_and_occupancy(counts, occ, "fold_spike_counts", "fold_occupancy")
+    active = counts.reshape(n_folds, n_units, -1).sum(axis=(0, 2)) > 0
+    folds_with_dwell = int(np.count_nonzero(occ.reshape(n_folds, -1).sum(axis=1) > 0))
+    if active.any() and folds_with_dwell < 2:
+        raise ValueError(
+            f"only {folds_with_dwell} fold has dwell time; cross-validation needs at "
+            "least 2, so that each held-out fold has training data"
+        )
+    shape = occ.shape[1:]
+    sizes = _bin_sizes(bin_size, len(shape))
+    if candidates is None:
+        extent = float(np.max(np.asarray(shape) * sizes))
+        cand = np.geomspace(sizes.min() / 2, max(extent, sizes.min()), 30)
+    else:
+        cand = np.unique(np.asarray(candidates, dtype=np.float64).ravel())
+        if cand.size == 0 or not np.all(np.isfinite(cand)) or cand[0] < 0:
+            raise ValueError("candidates must be non-negative and finite")
+
+    total_occ = occ.sum(axis=0)
+    total_counts = np.where(total_occ > 0, counts.sum(axis=0), 0.0)
+    score = np.zeros((n_units, cand.size))
+    for k in range(n_folds):
+        test_occ = occ[k]
+        seen = test_occ > 0
+        if not seen.any():
+            continue
+        # summed directly (not total minus held-out) so that bins visited
+        # only in the held-out fold have exactly zero training dwell
+        train = np.arange(n_folds) != k
+        train_occ = occ[train].sum(axis=0)
+        train_counts = np.where(train_occ > 0, counts[train].sum(axis=0), 0.0)
+        test_counts = counts[k][:, seen]
+        o = test_occ[seen]
+        mean_rate = train_counts.reshape(n_units, -1).sum(axis=1) / max(
+            train_occ.sum(), np.finfo(float).tiny
+        )
+        for i, s in enumerate(cand):
+            spk, den = _smoothed_counts_and_occupancy(
+                train_counts, train_occ, s / sizes, mode, truncate
+            )
+            reach = den[seen] > 0
+            lam = np.where(
+                reach,
+                spk[:, seen] / np.where(reach, den[seen], 1.0),
+                mean_rate[:, None],
+            )
+            score[:, i] += np.sum((lam * o - test_counts) ** 2 / o, axis=1)
+    score /= max(total_occ.sum(), np.finfo(float).tiny)
+
+    silent = total_counts.reshape(n_units, -1).sum(axis=1) == 0
+    failed = ~silent & ~np.isfinite(score).all(axis=1)
+    if failed.any():
+        raise FloatingPointError(
+            f"cross-validation scores of units {np.flatnonzero(failed).tolist()} "
+            "are not finite (the counts or occupancy overflow in float64); "
+            "rescale them"
+        )
+    sigma = cand[np.argmin(score, axis=1)]
+    sigma[silent] = np.nan
+    return KernelBandwidthCVResult(sigma, cand, score)

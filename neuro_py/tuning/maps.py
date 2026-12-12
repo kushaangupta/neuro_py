@@ -17,7 +17,12 @@ from typing_extensions import override
 
 from neuro_py.stats.stats import get_significant_events
 from neuro_py.tuning import fields
-from neuro_py.tuning.smoothing import adaptive_smooth
+from neuro_py.tuning.smoothing import (
+    KernelBandwidthCVResult,
+    adaptive_smooth,
+    kernel_bandwidth_cv,
+    kernel_ratemap,
+)
 
 
 _DEFAULT_MIN_DURATION_S = 0.05
@@ -53,16 +58,26 @@ def _constant_maps(tc: Any) -> NDArray[np.bool_]:
     return np.all(rate == rate[:, :1], axis=1)
 
 
+def _unit_ids_of(tc: Any) -> List[Any]:
+    """A tuning curve's unit IDs as a list.
+
+    nelpy stores a scalar ID on the single-unit curves it yields while
+    iterating, and its ``unit_ids`` property then fails.
+    """
+    ids = tc._unit_ids if hasattr(tc, "_unit_ids") else tc.unit_ids
+    return np.atleast_1d(ids).tolist()
+
+
 def _mark_silent_units(tc: Any, silent: NDArray[np.bool_]) -> None:
     """Record which units had no spikes in their map, by unit ID."""
-    ids = np.atleast_1d(tc.unit_ids)
+    ids = np.array(_unit_ids_of(tc))
     setattr(tc, "_silent_unit_ids", tuple(ids[silent].tolist()))
 
 
 def _silent_units(tc: Any) -> NDArray[np.bool_]:
     """Units recorded by ``_mark_silent_units``, in ``tc``'s current order."""
     ids = getattr(tc, "_silent_unit_ids", ())
-    return np.isin(np.atleast_1d(tc.unit_ids), ids)
+    return np.isin(_unit_ids_of(tc), ids)
 
 
 def _uninformative_maps(tc: Any) -> NDArray[np.bool_]:
@@ -109,13 +124,28 @@ def _interpolated_spike_counts(
     st: nel.SpikeTrainArray,
     pos: Union[nel.AnalogSignalArray, nel.PositionArray],
     bin_edges: List[NDArray[Any]],
+    fold_cuts: Optional[NDArray[np.float64]] = None,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Bin dwell times and spikes along the same piecewise-linear path."""
+    """Bin dwell times and spikes along the same piecewise-linear path.
+
+    With ``fold_cuts`` (increasing times), the path is also split at each cut
+    and the maps are returned per fold, with a leading fold axis: fold ``k``
+    holds time from ``fold_cuts[k - 1]`` to ``fold_cuts[k]``. A spike exactly
+    on a cut belongs to the later fold. The folds add up to the full maps.
+    """
     shape = tuple(len(edges) - 1 for edges in bin_edges)
-    occupancy = np.zeros(shape)
-    counts = np.zeros((st.data.shape[0], *shape))
-    if pos.isempty or occupancy.size == 0:
+    cuts = np.empty(0) if fold_cuts is None else np.asarray(fold_cuts, float)
+    n_folds = cuts.size + 1
+    occupancy = np.zeros((n_folds, *shape))
+    counts = np.zeros((n_folds, st.data.shape[0], *shape))
+
+    def result() -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        if fold_cuts is None:
+            return occupancy[0], counts[0]
         return occupancy, counts
+
+    if pos.isempty or occupancy.size == 0:
+        return result()
 
     valid = np.isfinite(pos.data).all(axis=0)
     times = pos.abscissa_vals[valid]
@@ -128,14 +158,14 @@ def _interpolated_spike_counts(
     epochs = stops - starts >= 2
     starts, stops = starts[epochs], stops[epochs]
     if not starts.size:
-        return occupancy, counts
+        return result()
 
     pairs = np.arange(times.size - 1)
     epoch = np.searchsorted(starts, pairs, side="right") - 1
     inside_epoch = (epoch >= 0) & (pairs + 1 < stops[epoch])
     segments = np.flatnonzero(inside_epoch & (np.diff(times) > 0))
     if not segments.size:
-        return occupancy, counts
+        return result()
     begin = coordinates[segments]
     end = coordinates[segments + 1]
     delta = end - begin
@@ -160,6 +190,18 @@ def _interpolated_spike_counts(
         interior = (crossing > fraction_tol) & (crossing < 1 - fraction_tol)
         ids.append(crossed[interior])
         fractions.append(crossing[interior])
+    if cuts.size:
+        # split segments where they cross a fold boundary
+        t0, t1 = times[segments], times[segments + 1]
+        first_cut = np.searchsorted(cuts, t0, side="right")
+        n_cuts = np.searchsorted(cuts, t1, side="left") - first_cut
+        n_cuts = np.maximum(n_cuts, 0)
+        crossed = np.repeat(segment_ids, n_cuts)
+        offsets = np.cumsum(n_cuts) - n_cuts
+        cut_ids = first_cut[crossed] + np.arange(crossed.size) - offsets[crossed]
+        crossing = (cuts[cut_ids] - t0[crossed]) / (t1 - t0)[crossed]
+        ids.append(crossed)
+        fractions.append(crossing)
 
     ids_flat = np.concatenate(ids)
     fractions_flat = np.concatenate(fractions)
@@ -183,15 +225,20 @@ def _interpolated_spike_counts(
     first_times = times[segments[subsegments]]
     last_times = times[segments[subsegments] + 1]
     elapsed = last_times - first_times
-    in_bounds = bins >= 0
+    n_bins = int(np.prod(shape))
+    fold_bins = bins
+    if cuts.size:
+        middle = first_times + midpoints * elapsed
+        fold_bins = np.where(bins >= 0, _fold_of(middle, cuts) * n_bins + bins, -1)
+    in_bounds = fold_bins >= 0
     occupancy = (
         np.bincount(
-            bins[in_bounds],
+            fold_bins[in_bounds],
             weights=((right - left) * elapsed)[in_bounds],
             minlength=occupancy.size,
         )
         .astype(np.float64, copy=False)
-        .reshape(shape)
+        .reshape(occupancy.shape)
     )
 
     if not st.isempty:
@@ -206,11 +253,15 @@ def _interpolated_spike_counts(
             interval = np.searchsorted(subsegment_starts, spikes, side="right") - 1
             on_path = (interval >= 0) & (spikes <= subsegment_stops[interval])
             spike_bins = bins[interval[on_path]]
-            counts[unit] = np.bincount(
+            if cuts.size:
+                # fold by the spike's own time, so a spike on a cut is in the later fold
+                folds = _fold_of(spikes[on_path], cuts)
+                spike_bins = np.where(spike_bins >= 0, folds * n_bins + spike_bins, -1)
+            counts[:, unit] = np.bincount(
                 spike_bins[spike_bins >= 0], minlength=occupancy.size
-            ).reshape(shape)
+            ).reshape(occupancy.shape)
 
-    return occupancy, counts
+    return result()
 
 
 def _spike_counts_to_rates(
@@ -285,17 +336,92 @@ def _check_adaptive_fallback(fallback: Any) -> None:
         )
 
 
+_SMOOTH_METHODS = ("gaussian", "adaptive", "gaussian_cv")
+
+
 def _check_smooth_method(smooth_method: str, smooth_before_division: bool) -> None:
     """Validate the smoothing method and its combination with other options."""
-    if smooth_method not in ("gaussian", "adaptive"):
+    if smooth_method not in _SMOOTH_METHODS:
         raise ValueError(
-            f"smooth_method must be 'gaussian' or 'adaptive', got {smooth_method!r}"
+            "smooth_method must be 'gaussian', 'adaptive' or 'gaussian_cv', "
+            f"got {smooth_method!r}"
         )
     if smooth_method == "adaptive" and smooth_before_division:
         raise ValueError(
             "smooth_before_division cannot be combined with smooth_method='adaptive', "
             "which already smooths spike counts and occupancy separately"
         )
+
+
+def _fold_cuts(support: nel.EpochArray, n_folds: int) -> NDArray[np.float64]:
+    """Times that split ``support`` into ``n_folds`` consecutive pieces of equal
+    total duration (``n_folds - 1`` increasing times)."""
+    intervals = None if support.isempty else support.merge().data
+    if intervals is None or intervals.size == 0:
+        return np.full(n_folds - 1, np.inf)
+    cumulative = np.r_[0.0, np.cumsum(intervals[:, 1] - intervals[:, 0])]
+    targets = cumulative[-1] * np.arange(1, n_folds) / n_folds
+    # a target on an interval boundary cuts at the start of the next interval
+    which = np.clip(np.searchsorted(cumulative, targets, side="right") - 1, 0,
+                    len(intervals) - 1)
+    return intervals[which, 0] + targets - cumulative[which]
+
+
+def _fold_of(times: NDArray[Any], cuts: NDArray[np.float64]) -> NDArray[np.intp]:
+    """Fold index of each time; a time exactly on a cut belongs to the later fold."""
+    return np.searchsorted(cuts, times, side="right")
+
+
+def _check_spike_train(st_data: Any, smooth_method: str) -> nel.SpikeTrainArray:
+    if not isinstance(st_data, nel.core._eventarray.SpikeTrainArray):
+        raise ValueError(
+            f"smooth_method={smooth_method!r} requires spike trains "
+            "(nelpy.SpikeTrainArray), not analog signals"
+        )
+    return st_data
+
+
+def _unit_kwargs(st_data: Any, n_units: int) -> dict[str, Any]:
+    """Unit IDs and labels of ``st_data``, for the tuning curve built from it."""
+    ids = getattr(st_data, "unit_ids", None)
+    if ids is None or len(ids) != n_units:
+        return {}
+    kwargs: dict[str, Any] = {"unit_ids": list(ids)}
+    labels = getattr(st_data, "unit_labels", None)
+    if labels is not None and len(labels) == n_units:
+        kwargs["unit_labels"] = list(labels)
+    return kwargs
+
+
+def _attach_cv_result(tc: Any, result: Optional[KernelBandwidthCVResult]) -> None:
+    """Store a cross-validation result on the tuning curve it produced.
+
+    Rows are keyed by unit ID, so `cv_result_of` stays right after nelpy
+    selects or reorders the curve's units.
+    """
+    ids = tuple(_unit_ids_of(tc))
+    attached = None if result is None else (ids, result)
+    setattr(tc, "_cv_result_by_unit", attached)
+
+
+def cv_result_of(tc: Any) -> Optional[KernelBandwidthCVResult]:
+    """Cross-validation result of a ``gaussian_cv`` tuning curve, in its unit order.
+
+    Returns None for other tuning curves, or if the curve holds units that
+    the result does not cover.
+    """
+    attached = getattr(tc, "_cv_result_by_unit", None)
+    if attached is None:
+        return None
+    ids, result = attached
+    row = {unit: i for i, unit in enumerate(ids)}
+    try:
+        rows = [row[unit] for unit in _unit_ids_of(tc)]
+    except KeyError:
+        return None
+    return KernelBandwidthCVResult(
+        result.sigma[rows], result.candidates, result.score[rows]
+    )
 
 
 class NDimensionalBinner:
@@ -306,6 +432,8 @@ class NDimensionalBinner:
     This class provides low-level functionality to create N-dimensional tuning curves
     by binning spike train or continuous data along multiple spatial or behavioral dimensions.
     """
+
+    cv_result: Optional[KernelBandwidthCVResult] = None
 
     def __init__(self):
         pass
@@ -325,6 +453,7 @@ class NDimensionalBinner:
         interpolate_dwell: bool = False,
         smooth_method: str = "gaussian",
         adaptive_kwargs: Optional[dict[str, Any]] = None,
+        cv_kwargs: Optional[dict[str, Any]] = None,
     ) -> tuple[Any, NDArray[Any], NDArray[Any]]:
         """
         Create an N-dimensional tuning curve from spike and position data.
@@ -361,10 +490,20 @@ class NDimensionalBinner:
             and occupancy maps (see `neuro_py.tuning.smoothing.adaptive_smooth`)
             and ignores ``tuning_curve_sigma``. Adaptive smoothing supports up
             to 3 dimensions, needs spike trains and cannot be combined with
-            ``smooth_before_division``.
+            ``smooth_before_division``. "gaussian_cv" smooths spike counts and
+            occupancy before division with a width chosen for each unit by
+            cross-validation (see `neuro_py.tuning.smoothing.kernel_bandwidth_cv`)
+            and ignores ``tuning_curve_sigma``; it needs spike trains. The
+            result is stored in ``cv_result`` and on the returned tuning
+            curve (read it with `cv_result_of`).
         adaptive_kwargs : dict, optional
             Keyword arguments for ``adaptive_smooth`` (``alpha``, ``max_radius``,
             ``fallback``, ``parallel``) when ``smooth_method="adaptive"``.
+        cv_kwargs : dict, optional
+            Options for ``smooth_method="gaussian_cv"``: ``n_folds`` (default
+            10 contiguous blocks of time), ``candidates`` (widths to compare, in
+            position units) and ``sigma`` (use these widths, one per unit,
+            instead of cross-validating).
 
         Notes
         -----
@@ -397,9 +536,14 @@ class NDimensionalBinner:
         _check_smooth_method(smooth_method, smooth_before_division)
 
         smooth_spikes = False
+        cv_result = None
         if smooth_method == "adaptive":
             occupancy, ratemap = self._adaptive_spike_map(
                 st_data, pos_data, bin_edges, interpolate_dwell, adaptive_kwargs
+            )
+        elif smooth_method == "gaussian_cv":
+            occupancy, ratemap, cv_result = self._cv_spike_map(
+                st_data, pos_data, bin_edges, interpolate_dwell, smooth_mode, cv_kwargs
             )
         elif (smooth_before_division or interpolate_dwell) and isinstance(
             st_data, nel.core._eventarray.SpikeTrainArray
@@ -427,6 +571,7 @@ class NDimensionalBinner:
                 ratemap=ratemap,
                 extmin=bin_edges[0][0],
                 extmax=bin_edges[0][-1],
+                **_unit_kwargs(st_data, ratemap.shape[0]),
             )
         elif n_dims == 2:
             tc = nel.TuningCurve2D(
@@ -437,16 +582,26 @@ class NDimensionalBinner:
                 ext_ymax=bin_edges[1][-1],
                 ext_ny=len(bin_edges[1]) - 1,
                 ext_nx=len(bin_edges[0]) - 1,
+                **_unit_kwargs(st_data, ratemap.shape[0]),
             )
         else:
             # For N-dimensional (N > 2), use nelpy's TuningCurveND class
             # Calculate extents for each dimension
             ext_min = [bin_edges[i][0] for i in range(n_dims)]
             ext_max = [bin_edges[i][-1] for i in range(n_dims)]
-            tc = nel.TuningCurveND(ratemap=ratemap, ext_min=ext_min, ext_max=ext_max)
+            tc = nel.TuningCurveND(
+                ratemap=ratemap,
+                ext_min=ext_min,
+                ext_max=ext_max,
+                **_unit_kwargs(st_data, ratemap.shape[0]),
+            )
 
         tc._occupancy = occupancy
         _mark_silent_units(tc, silent)
+        if smooth_method == "gaussian_cv":
+            # the widths travel with the map they produced
+            _attach_cv_result(tc, cv_result)
+            self._store_cv_result(cv_result)
 
         # Apply smoothing if requested
         if (
@@ -530,21 +685,123 @@ class NDimensionalBinner:
         adaptive_kwargs: Optional[dict[str, Any]] = None,
     ) -> tuple[NDArray[Any], NDArray[Any]]:
         """Occupancy and adaptively smoothed rates (Hz) for N-dimensional bins."""
-        if not isinstance(st_data, nel.core._eventarray.SpikeTrainArray):
-            raise ValueError(
-                "smooth_method='adaptive' requires spike trains "
-                "(nelpy.SpikeTrainArray), not analog signals"
-            )
-        if interpolate_dwell:
-            occupancy, counts = _interpolated_spike_counts(st_data, pos_data, bin_edges)
-        else:
-            occupancy = self._compute_occupancy_nd(pos_data, bin_edges)
-            counts = self._compute_ratemap_nd(
-                st_data, pos_data, occupancy, bin_edges, normalize=False
-            )
-        return occupancy, self._adaptive_ratemap(
-            st_data, counts, occupancy, adaptive_kwargs
+        spikes = _check_spike_train(st_data, "adaptive")
+        occupancy, counts = self._occupancy_and_counts(
+            spikes, pos_data, bin_edges, interpolate_dwell
         )
+        return occupancy, self._adaptive_ratemap(
+            spikes, counts, occupancy, adaptive_kwargs
+        )
+
+    def _occupancy_and_counts(
+        self,
+        st_data: nel.SpikeTrainArray,
+        pos_data: Union[nel.AnalogSignalArray, nel.PositionArray],
+        bin_edges: List[NDArray[Any]],
+        interpolate_dwell: bool,
+    ) -> tuple[NDArray[Any], NDArray[Any]]:
+        """Unsmoothed dwell time (s) and spike counts for N-dimensional bins."""
+        if interpolate_dwell:
+            return _interpolated_spike_counts(st_data, pos_data, bin_edges)
+        shape = tuple(len(edges) - 1 for edges in bin_edges)
+        if pos_data.isempty:
+            return np.zeros(shape), np.zeros((st_data.n_units, *shape))
+        occupancy = self._compute_occupancy_nd(pos_data, bin_edges)
+        counts = self._compute_ratemap_nd(
+            st_data, pos_data, occupancy, bin_edges, normalize=False
+        )
+        return occupancy, counts
+
+    def _cv_spike_map(
+        self,
+        st_data: Union[nel.SpikeTrainArray, nel.AnalogSignalArray],
+        pos_data: Union[nel.AnalogSignalArray, nel.PositionArray],
+        bin_edges: List[NDArray[Any]],
+        interpolate_dwell: bool,
+        mode: str,
+        cv_kwargs: Optional[dict[str, Any]] = None,
+    ) -> tuple[NDArray[Any], NDArray[Any], Optional[KernelBandwidthCVResult]]:
+        """Occupancy, kernel rate maps (Hz) and cross-validation result.
+
+        The widths are chosen from contiguous blocks of ``pos_data``'s support,
+        unless ``cv_kwargs["sigma"]`` gives them (the result is then None).
+        Position samples, spikes and interpolated path pieces are assigned to
+        blocks by time after interpolating over the whole recording, so the
+        blocks add up to the full maps.
+        """
+        spikes = _check_spike_train(st_data, "gaussian_cv")
+        options = dict(cv_kwargs or {})
+        n_folds = options.get("n_folds", 10)
+        occupancy, counts = self._occupancy_and_counts(
+            spikes, pos_data, bin_edges, interpolate_dwell
+        )
+        bin_size = [(edges[-1] - edges[0]) / (len(edges) - 1) for edges in bin_edges]
+        sigma = options.get("sigma")
+        result = None
+        if sigma is None:
+            fold_occupancy, fold_counts = self._fold_occupancy_and_counts(
+                spikes,
+                pos_data,
+                bin_edges,
+                interpolate_dwell,
+                _fold_cuts(pos_data.support, n_folds),
+            )
+            result = kernel_bandwidth_cv(
+                fold_counts, fold_occupancy, bin_size, options.get("candidates"), mode
+            )
+            sigma = result.sigma
+        ratemap = kernel_ratemap(counts, occupancy, sigma, bin_size, mode)
+        return occupancy, ratemap, result
+
+    def _fold_occupancy_and_counts(
+        self,
+        st_data: nel.SpikeTrainArray,
+        pos_data: Union[nel.AnalogSignalArray, nel.PositionArray],
+        bin_edges: List[NDArray[Any]],
+        interpolate_dwell: bool,
+        cuts: NDArray[np.float64],
+    ) -> tuple[NDArray[Any], NDArray[Any]]:
+        """Dwell time (s) and spike counts per block of time between ``cuts``.
+
+        Shapes ``(n_folds, *shape)`` and ``(n_folds, n_units, *shape)``; summed
+        over blocks they equal ``_occupancy_and_counts``.
+        """
+        if interpolate_dwell:
+            return _interpolated_spike_counts(st_data, pos_data, bin_edges, cuts)
+        shape = tuple(len(edges) - 1 for edges in bin_edges)
+        n_folds, n_bins = cuts.size + 1, int(np.prod(shape))
+        occupancy = np.zeros((n_folds, *shape))
+        counts = np.zeros((n_folds, st_data.n_units, *shape))
+        if pos_data.isempty:
+            return occupancy, counts
+
+        def binned(values: NDArray[Any], times: NDArray[Any]) -> NDArray[Any]:
+            flat = _flat_spatial_bins(values, bin_edges, shape)
+            keep = flat >= 0
+            index = _fold_of(times[keep], cuts) * n_bins + flat[keep]
+            return np.bincount(index, minlength=n_folds * n_bins)
+
+        data = np.asarray(pos_data.data, dtype=np.float64)
+        ts = pos_data.abscissa_vals
+        occupancy = binned(data.T, ts).reshape(occupancy.shape) / pos_data.fs
+        # spike positions interpolated over the whole recording, as in the full map
+        valid = ~np.isnan(data).any(axis=0)
+        if st_data.isempty:  # nelpy can hold None for units without spikes here
+            return occupancy, counts
+        for unit, spikes in enumerate(st_data.data):
+            positions = np.column_stack(
+                [
+                    np.interp(spikes, ts[valid], d[valid], left=np.nan, right=np.nan)
+                    for d in data
+                ]
+            )
+            counts[:, unit] = binned(positions, spikes).reshape((n_folds, *shape))
+        return occupancy, counts
+
+    def _store_cv_result(self, result: Optional[KernelBandwidthCVResult]) -> None:
+        """Keep the latest cross-validation result on the binner (``cv_result``)."""
+        if result is not None:
+            self.cv_result = result
 
     @staticmethod
     def _adaptive_ratemap(
@@ -554,11 +811,7 @@ class NDimensionalBinner:
         adaptive_kwargs: Optional[dict[str, Any]] = None,
     ) -> NDArray[Any]:
         """Adaptively smooth spike counts into rates (Hz); unvisited bins -> 0."""
-        if not isinstance(st_data, nel.core._eventarray.SpikeTrainArray):
-            raise ValueError(
-                "smooth_method='adaptive' requires spike trains "
-                "(nelpy.SpikeTrainArray), not analog signals"
-            )
+        _check_spike_train(st_data, "adaptive")
         kwargs = dict(adaptive_kwargs or {})
         _check_adaptive_fallback(kwargs.get("fallback", "zero"))
         # Spike positions are interpolated between position samples, so a spike
@@ -778,6 +1031,12 @@ class SpatialMap(NDimensionalBinner):
         smoothing needs spike trains (not analog signals), at most 3 dimensions,
         equal bin sizes along every dimension and ``smooth_before_division=False``.
         ``min_duration`` is not applied in adaptive mode; unvisited bins are 0.
+        "gaussian_cv" smooths spike counts and occupancy before division with
+        a Gaussian whose width is chosen separately for each unit by
+        cross-validation over ``cv_folds`` contiguous blocks of running time
+        (see `neuro_py.tuning.smoothing.kernel_bandwidth_cv`); the chosen
+        widths are in ``cv_sigma``. ``tuning_curve_sigma`` is ignored and spike
+        trains are required.
     adaptive_alpha : float, optional
         Scaling parameter for adaptive smoothing, with occupancy in seconds
         (larger = smoother). Default 200, equal to alpha = 10000 with
@@ -793,6 +1052,19 @@ class SpatialMap(NDimensionalBinner):
         Spikes in bins without sampled dwell time are dropped, as in the
         Gaussian maps. For NaN in bins that never meet the criterion, call
         `neuro_py.tuning.smoothing.adaptive_smooth` with ``fallback="nan"``.
+    cv_folds : int, optional
+        Number of contiguous blocks of running time used to choose the widths
+        with ``smooth_method="gaussian_cv"``. Default 10.
+    cv_sigmas : array_like, optional
+        Candidate widths, in position units, for ``smooth_method="gaussian_cv"``.
+        Default None: 30 log-spaced widths from half the smallest bin size to
+        the largest extent of the map.
+    cv_shuffle : str, optional
+        How ``shuffle_spatial_information`` smooths shuffled maps with
+        ``smooth_method="gaussian_cv"``. "refit" (default) chooses the widths
+        again for every shuffle, as for the observed map. "fixed" reuses the
+        observed widths: faster, but an approximation that can favour small
+        p-values (see the adaptive smoothing tutorial).
 
     Attributes
     ----------
@@ -806,6 +1078,16 @@ class SpatialMap(NDimensionalBinner):
         Speed data.
     run_epochs : nelpy.EpochArray
         Running epochs.
+    cv_sigma : Optional[np.ndarray]
+        With ``smooth_method="gaussian_cv"``, the width chosen for each unit
+        (NaN for units without running spikes); otherwise None.
+    cv_result : Optional[KernelBandwidthCVResult]
+        With ``smooth_method="gaussian_cv"``, the widths, candidates and
+        cross-validation scores behind ``tc``; otherwise None. Maps returned
+        by ``map_1d``/``map_2d``/``map_nd`` for other positions carry their own
+        result (read it with `neuro_py.tuning.maps.cv_result_of`) and leave
+        this one unchanged. Widths follow unit IDs when units are selected or
+        reordered.
     _min_allowed_gap : float
         Computed minimum allowed value for `max_gap` (seconds). This is
         calculated as (1/pos.fs) * (1 + tol) and is used when a user
@@ -849,6 +1131,10 @@ class SpatialMap(NDimensionalBinner):
     adaptive_max_radius: Optional[float] = None
     adaptive_fallback: str = "zero"
     _adaptive_parallel: bool = True
+    cv_folds: int = 10
+    cv_sigmas: Optional[NDArray[Any]] = None
+    cv_shuffle: str = "refit"
+    _cv_sigma_fixed: Optional[NDArray[Any]] = None
 
     def __init__(
         self,
@@ -882,6 +1168,9 @@ class SpatialMap(NDimensionalBinner):
         adaptive_alpha: float = 200.0,
         adaptive_max_radius: Optional[float] = None,
         adaptive_fallback: str = "zero",
+        cv_folds: int = 10,
+        cv_sigmas: Optional[Union[List[float], NDArray[Any]]] = None,
+        cv_shuffle: str = "refit",
     ) -> None:
         # Initialize the parent class
         super().__init__()
@@ -898,6 +1187,9 @@ class SpatialMap(NDimensionalBinner):
         self.adaptive_alpha = adaptive_alpha
         self.adaptive_max_radius = adaptive_max_radius
         self.adaptive_fallback = adaptive_fallback
+        self.cv_folds = cv_folds
+        self.cv_sigmas = None if cv_sigmas is None else np.asarray(cv_sigmas, float)
+        self.cv_shuffle = cv_shuffle
         self.min_duration = min_duration
         self.minbgrate = minbgrate
         self.n_shuff = n_shuff
@@ -1009,12 +1301,17 @@ class SpatialMap(NDimensionalBinner):
 
         # validate smoothing options
         _check_smooth_method(smooth_method, smooth_before_division)
+        if smooth_method in ("adaptive", "gaussian_cv"):
+            _check_spike_train(st, smooth_method)
+        if smooth_method == "gaussian_cv" and (
+            isinstance(cv_folds, (bool, np.bool_))
+            or not isinstance(cv_folds, (int, np.integer))
+            or cv_folds < 2
+        ):
+            raise ValueError("cv_folds must be an integer of at least 2")
+        if cv_shuffle not in ("refit", "fixed"):
+            raise ValueError("cv_shuffle must be 'refit' or 'fixed'")
         if smooth_method == "adaptive":
-            if not isinstance(st, nel.core._eventarray.SpikeTrainArray):
-                raise ValueError(
-                    "smooth_method='adaptive' requires spike trains "
-                    "(nelpy.SpikeTrainArray), not analog signals"
-                )
             if self.dim > 3:
                 raise ValueError("smooth_method='adaptive' supports at most 3 dimensions")
             _check_adaptive_fallback(adaptive_fallback)
@@ -1103,6 +1400,29 @@ class SpatialMap(NDimensionalBinner):
         # find place fields. Currently only collects metrics from peak field
         # self.find_fields()
 
+    @property
+    @override
+    def cv_result(self) -> Optional[KernelBandwidthCVResult]:
+        """Cross-validation result behind the stored map ``tc``."""
+        return cv_result_of(getattr(self, "tc", None))
+
+    @override
+    def _store_cv_result(self, result: Optional[KernelBandwidthCVResult]) -> None:
+        """Results stay on the tuning curve they produced (see ``cv_result``)."""
+
+    @property
+    def cv_sigma(self) -> Optional[NDArray[Any]]:
+        """Width chosen for each unit with ``smooth_method="gaussian_cv"``."""
+        return None if self.cv_result is None else self.cv_result.sigma
+
+    def _cv_kwargs(self) -> dict[str, Any]:
+        """Options for the cross-validated kernel maps from the instance settings."""
+        return dict(
+            n_folds=self.cv_folds,
+            candidates=self.cv_sigmas,
+            sigma=self._cv_sigma_fixed,
+        )
+
     def _adaptive_kwargs(self) -> dict[str, Any]:
         """Keyword arguments for adaptive_smooth built from the instance settings."""
         return dict(
@@ -1179,10 +1499,12 @@ class SpatialMap(NDimensionalBinner):
                 interpolate_dwell=self.interpolate_dwell,
                 smooth_method=self.smooth_method,
                 adaptive_kwargs=self._adaptive_kwargs(),
+                cv_kwargs=self._cv_kwargs(),
             )
             return tc, st_run
 
         smooth_spikes = False
+        cv_result = None
         if self.smooth_method == "adaptive":
             if self.interpolate_dwell:
                 occupancy, counts = _interpolated_spike_counts(
@@ -1195,6 +1517,15 @@ class SpatialMap(NDimensionalBinner):
                 )
             ratemap = self._adaptive_ratemap(
                 st_run, counts, occupancy, self._adaptive_kwargs()
+            )
+        elif self.smooth_method == "gaussian_cv":
+            occupancy, ratemap, cv_result = self._cv_spike_map(
+                st_run,
+                pos_run,
+                [self.x_edges],
+                self.interpolate_dwell,
+                self.smooth_mode,
+                self._cv_kwargs(),
             )
         elif (self.smooth_before_division or self.interpolate_dwell) and isinstance(
             st_run, nel.core._eventarray.SpikeTrainArray
@@ -1222,10 +1553,13 @@ class SpatialMap(NDimensionalBinner):
             ratemap=ratemap,
             extmin=self.x_edges[0],
             extmax=self.x_edges[-1],
+            **_unit_kwargs(st_run, ratemap.shape[0]),
         )
 
         tc._occupancy = occupancy
         _mark_silent_units(tc, silent)
+        if self.smooth_method == "gaussian_cv":
+            _attach_cv_result(tc, cv_result)
 
         if (
             self.smooth_method == "gaussian"
@@ -1399,6 +1733,7 @@ class SpatialMap(NDimensionalBinner):
                 interpolate_dwell=self.interpolate_dwell,
                 smooth_method=self.smooth_method,
                 adaptive_kwargs=self._adaptive_kwargs(),
+                cv_kwargs=self._cv_kwargs(),
             )
             return tc, st_run
 
@@ -1407,6 +1742,7 @@ class SpatialMap(NDimensionalBinner):
         ext_nx, ext_ny = len(self.x_edges) - 1, len(self.y_edges) - 1
 
         smooth_spikes = False
+        cv_result = None
         if self.smooth_method == "adaptive":
             if self.interpolate_dwell:
                 occupancy, counts = _interpolated_spike_counts(
@@ -1419,6 +1755,15 @@ class SpatialMap(NDimensionalBinner):
                 )
             ratemap = self._adaptive_ratemap(
                 st_run, counts, occupancy, self._adaptive_kwargs()
+            )
+        elif self.smooth_method == "gaussian_cv":
+            occupancy, ratemap, cv_result = self._cv_spike_map(
+                st_run,
+                pos_run,
+                [self.x_edges, self.y_edges],
+                self.interpolate_dwell,
+                self.smooth_mode,
+                self._cv_kwargs(),
             )
         elif (self.smooth_before_division or self.interpolate_dwell) and isinstance(
             st_run, nel.core._eventarray.SpikeTrainArray
@@ -1450,9 +1795,12 @@ class SpatialMap(NDimensionalBinner):
             ext_ymax=self.y_edges[-1],
             ext_ny=ext_ny,
             ext_nx=ext_nx,
+            **_unit_kwargs(st_run, ratemap.shape[0]),
         )
         tc._occupancy = occupancy
         _mark_silent_units(tc, silent)
+        if self.smooth_method == "gaussian_cv":
+            _attach_cv_result(tc, cv_result)
 
         if (
             self.smooth_method == "gaussian"
@@ -1624,6 +1972,7 @@ class SpatialMap(NDimensionalBinner):
             interpolate_dwell=self.interpolate_dwell,
             smooth_method=self.smooth_method,
             adaptive_kwargs=self._adaptive_kwargs(),
+            cv_kwargs=self._cv_kwargs(),
         )
 
         return tc, st_run
@@ -1713,11 +2062,11 @@ class SpatialMap(NDimensionalBinner):
                 fs=pos_run.fs,
             )
             if dim == 1:
-                tc, _ = self.map_1d(shuffled_pos)
+                tc, _ = mapper.map_1d(shuffled_pos)
             elif dim == 2:
-                tc, _ = self.map_2d(shuffled_pos)
+                tc, _ = mapper.map_2d(shuffled_pos)
             else:
-                tc, _ = self.map_nd(shuffled_pos)
+                tc, _ = mapper.map_nd(shuffled_pos)
             return _spatial_information(tc)
 
         # Restrict position data to running epochs before creating shuffles so
@@ -1731,8 +2080,18 @@ class SpatialMap(NDimensionalBinner):
         pos_data_shuff = create_shuffled_coordinates(pos_run.data, n_shuff=self.n_shuff)
 
         # construct tuning curves for each position shuffle
-        # (avoid nested numba threading inside joblib workers)
-        self._adaptive_parallel = not self.parallel_shuff
+        # (avoid nested numba threading inside joblib workers). Cross-validated
+        # kernel maps choose their widths again for every shuffle, unless
+        # cv_shuffle="fixed" asks to reuse the observed widths.
+        # Shuffled maps are built from the spike trains of the stored map's
+        # units, in its order, so observed and shuffled values (and reused
+        # widths) belong to the same neurons even after the map's units were
+        # selected or reordered.
+        mapper = copy.copy(self)
+        mapper.st = self._spike_train_for_map()
+        mapper._adaptive_parallel = not self.parallel_shuff
+        if self.cv_shuffle == "fixed":
+            mapper._cv_sigma_fixed = self.cv_sigma
         try:
             if self.parallel_shuff:
                 num_cores = min(multiprocessing.cpu_count(), len(pos_data_shuff))
@@ -1748,7 +2107,8 @@ class SpatialMap(NDimensionalBinner):
                     for shuffled_pos in pos_data_shuff
                 ]
         finally:
-            self._adaptive_parallel = True
+            mapper._adaptive_parallel = True
+            mapper._cv_sigma_fixed = None
 
         # calculate p values for the obs vs null
         _, pvalues, zscores = get_significant_events(
@@ -1761,8 +2121,7 @@ class SpatialMap(NDimensionalBinner):
         zscores = np.asarray(zscores, dtype=float)
         pvalues[uninformative] = 1.0
         zscores[uninformative] = np.nan
-        self.spatial_information_pvalues = pvalues
-        self.spatial_information_zscore = zscores
+        self._store_unit_stats(pvalues=pvalues, zscores=zscores)
 
         return self.spatial_information_pvalues
 
@@ -1947,6 +2306,9 @@ class SpatialMap(NDimensionalBinner):
                 np.nan if self.adaptive_max_radius is None else self.adaptive_max_radius
             )
             firingRateMap["adaptive_fallback"] = self.adaptive_fallback
+        if self.cv_sigma is not None:
+            firingRateMap["cv_sigma"] = self.cv_sigma
+            firingRateMap["cv_shuffle"] = self.cv_shuffle
 
         # store position speed and timestamps
         if self.speed is None:
@@ -1970,11 +2332,74 @@ class SpatialMap(NDimensionalBinner):
             {"firingRateMap": firingRateMap},
         )
 
+    def _spike_train_for_map(self) -> Any:
+        """The spike trains of the stored map's units, in the map's order."""
+        map_ids = _unit_ids_of(self.tc)
+        st_ids = list(self.st.unit_ids)
+        if map_ids == st_ids:
+            return self.st
+        missing = [u for u in map_ids if u not in st_ids]
+        if missing:
+            raise ValueError(
+                f"units {missing} of the stored map are not in the spike train, "
+                "so the map and the spike train no longer describe the same units"
+            )
+        return self.st._unit_subset(map_ids)
+
+    def _store_unit_stats(self, **stats: NDArray[Any]) -> None:
+        """Store per-unit results keyed by unit ID (see `_unit_stat`)."""
+        ids = tuple(_unit_ids_of(self.tc))
+        self._unit_stats = {name: (ids, np.asarray(v)) for name, v in stats.items()}
+
+    def _unit_stat(self, name: str, legacy: str) -> NDArray[Any]:
+        """A stored per-unit result in the map's current unit order.
+
+        Units added since it was computed get NaN.
+        """
+        stats = self.__dict__.get("_unit_stats", {})
+        if name not in stats:
+            if legacy in self.__dict__:  # maps pickled by older versions
+                return self.__dict__[legacy]
+            raise AttributeError(f"{legacy} is computed by shuffle_spatial_information")
+        ids, values = stats[name]
+        row = {unit: i for i, unit in enumerate(ids)}
+        out = np.full(len(_unit_ids_of(self.tc)), np.nan)
+        for j, unit in enumerate(_unit_ids_of(self.tc)):
+            if unit in row:
+                out[j] = values[row[unit]]
+        return out
+
+    @property
+    def spatial_information_pvalues(self) -> NDArray[Any]:
+        """Shuffle p-values of spatial information, in the map's unit order."""
+        return self._unit_stat("pvalues", "spatial_information_pvalues")
+
+    @property
+    def spatial_information_zscore(self) -> NDArray[Any]:
+        """Shuffle z-scores of spatial information, in the map's unit order."""
+        return self._unit_stat("zscores", "spatial_information_zscore")
+
     def _unit_subset(self, unit_list):
+        """Copy with only the units in ``unit_list`` (unit IDs), in that order."""
+        unit_list = list(np.atleast_1d(unit_list).tolist())
+        ids = _unit_ids_of(self.tc)
+        missing = [u for u in unit_list if u not in ids]
+        if missing:
+            raise ValueError(f"units {missing} are not in the map")
         newtuningcurve = copy.copy(self)
         newtuningcurve.st = newtuningcurve.st._unit_subset(unit_list)
         newtuningcurve.st_run = newtuningcurve.st_run._unit_subset(unit_list)
-        newtuningcurve.tc = self.tc._unit_subset(unit_list)
+        rows = [ids.index(u) for u in unit_list]
+        if hasattr(self.tc, "_unit_subset"):
+            tc = self.tc._unit_subset(unit_list)
+        else:  # nelpy's 2D and ND curves select units by position
+            tc = self.tc[rows]
+        # per-unit results of find_fields, stored on the curve
+        for name in ("field_width", "field_peak_rate", "field_mask"):
+            values = getattr(self.tc, name, None)
+            if values is not None and len(values) == len(ids):
+                setattr(tc, name, np.asarray(values)[rows])
+        newtuningcurve.tc = tc
         return newtuningcurve
 
     @property
