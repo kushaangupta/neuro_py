@@ -124,15 +124,15 @@ def _disk_offsets(
     r_cover = math.isqrt(cover_sq - 1) + 1 if cover_sq > 0 else 0  # ceil(sqrt)
     r_table = max(1, min(n_radii, r_cover))
     r2 = r_table * r_table
-    axes = [
-        np.arange(max(low, -r_table), min(high, r_table) + 1, dtype=np.int64)
-        for low, high in bounds
-    ]
+    clipped = [(max(low, -r_table), min(high, r_table)) for low, high in bounds]
     # Work along the two shortest axes and run along the longest, so that
-    # per-pair arrays stay small whatever the map's orientation.
-    perm = sorted(range(3), key=lambda a: axes[a].size)
-    a0, a1, a2 = (axes[a] for a in perm)
-    lo2, hi2 = int(a2[0]), int(a2[-1])
+    # per-pair arrays stay small whatever the map's orientation. Only the
+    # bounds of the longest axis are needed; it is never built as an array.
+    perm = sorted(range(3), key=lambda a: clipped[a][1] - clipped[a][0])
+    a0, a1 = (
+        np.arange(clipped[a][0], clipped[a][1] + 1, dtype=np.int64) for a in perm[:2]
+    )
+    lo2, hi2 = clipped[perm[2]]
     rows = max(1, _OFFSET_CHUNK_ENTRIES // max(a1.size, 1))
 
     def runs(i_vals: NDArray[Any]) -> Tuple[NDArray[Any], NDArray[Any]]:
@@ -167,20 +167,24 @@ def _disk_offsets(
         js = np.flatnonzero(length)
         if not js.size:
             continue
-        # split the pairs into groups whose runs add up to about one chunk
-        run_ends = np.cumsum(length[js])
-        splits = np.searchsorted(
-            run_ends,
-            np.arange(_OFFSET_CHUNK_ENTRIES, run_ends[-1], _OFFSET_CHUNK_ENTRIES),
-            side="right",
-        )
-        for j in np.split(js, splits):
-            n = int(length[j].sum())
-            if n == 0:
-                continue
-            run_start = np.cumsum(length[j]) - length[j]
-            k = np.repeat(first[j] - run_start, length[j]) + np.arange(n)
-            jj = np.repeat(a1[j], length[j])
+        # The row's runs, laid end to end, are built one chunk at a time; a
+        # run that crosses a chunk boundary (or is longer than a chunk) is
+        # split there, so no block holds more than one chunk of offsets.
+        run_len = length[js]
+        run_end = np.cumsum(run_len)
+        run_start = run_end - run_len
+        total = int(run_end[-1])
+        for s in range(0, total, _OFFSET_CHUNK_ENTRIES):
+            e = min(s + _OFFSET_CHUNK_ENTRIES, total)
+            q = slice(
+                int(np.searchsorted(run_end, s, side="right")),
+                int(np.searchsorted(run_start, e, side="left")),
+            )
+            lens = np.minimum(run_end[q], e) - np.maximum(run_start[q], s)
+            n = e - s
+            # entry at stream position p of run j: first[j] + p - run_start[j]
+            k = np.repeat(first[js[q]] - run_start[q] + s, lens) + np.arange(n)
+            jj = np.repeat(a1[js[q]], lens)
             block = np.empty((n, 3), dtype=np.int32)
             block[:, perm[0]] = i
             block[:, perm[1]] = jj
@@ -207,21 +211,25 @@ def _disk_offsets(
 
 
 def _adaptive_kernel(
-    spk, occ, alpha, offsets, cut, max_radius, circular, fallback,
+    spk, units, occ, alpha, offsets, cut, max_radius, circular, fallback,
     rate, radius, sm_spk, sm_occ,
 ):
     """Numba kernel. ``spk``: (n_units, n0, n1, n2); ``occ``: (n0, n1, n2).
+
+    Only the units listed in ``units`` are estimated, in place in the output
+    arrays (same shape as ``spk``); other units are left untouched.
 
     ``cut`` covers radii up to the one whose disk holds the whole map; up to
     ``max_radius`` the pooled counts then stay the same, so the first radius
     meeting the criterion is found in closed form.
     """
-    n_units, n0, n1, n2 = spk.shape
+    _, n0, n1, n2 = spk.shape
     n_bins = n0 * n1 * n2
     n_radii = cut.shape[0]
-    for t in prange(n_units * n_bins):
-        u = t // n_bins
-        b = t - u * n_bins
+    for t in prange(units.shape[0] * n_bins):
+        q = t // n_bins
+        u = units[q]
+        b = t - q * n_bins
         i0 = b // (n1 * n2)
         rem = b - i0 * n1 * n2
         i1 = rem // n2
@@ -449,19 +457,16 @@ def adaptive_smooth(
     silent = spk4.reshape(spk4.shape[0], -1).sum(axis=1) == 0
     active = np.flatnonzero(~silent)
     if active.size:
-        part = [np.full((active.size,) + shape3, np.nan) for _ in range(4)]
         n_threads = numba.get_num_threads()
         if not parallel:
             numba.set_num_threads(1)
         try:
             _kernel(
-                np.ascontiguousarray(spk4[active]), occ3, alpha, offsets, cut,
-                n_radii, circ3, _FALLBACKS[fallback], *part,
+                spk4, active, occ3, alpha, offsets, cut,
+                n_radii, circ3, _FALLBACKS[fallback], *out,
             )
         finally:
             numba.set_num_threads(n_threads)
-        for whole, piece in zip(out, part):
-            whole[active] = piece
     rate, radius, sm_spk, sm_occ = out
 
     # units without spikes: exact estimate is 0 everywhere visited
@@ -559,6 +564,30 @@ def _as_points(arr: ArrayLike, n_dims: Optional[int], name: str) -> NDArray[Any]
     if n_dims is not None and out.shape[1] != n_dims:
         raise ValueError(f"{name} must have {n_dims} column(s), like positions")
     return out[~np.isnan(out).any(axis=1)]
+
+
+def _nominal_bin_width(edges: NDArray[np.float64], given: NDArray[Any]) -> float:
+    """Width of equally spaced ``edges``, checked against the whole grid.
+
+    The width comes from the full span. Every edge must lie on that grid up
+    to the rounding of the edges in their own precision (``given``'s dtype),
+    and that rounding must be small next to the width, or the grid could
+    not be told apart from unequal bins.
+    """
+    n = edges.size - 1
+    width = (edges[-1] - edges[0]) / n
+    dtype = given.dtype if np.issubdtype(given.dtype, np.floating) else np.float64
+    scale = float(np.abs(edges).max())
+    rounding = 2 * float(np.spacing(np.asarray(scale, dtype=dtype)))
+    if rounding > 0.01 * width:
+        raise ValueError(
+            f"bin edges in {np.dtype(dtype).name} cannot resolve bins of width "
+            f"{width:.6g} at coordinates near {scale:.6g}; pass float64 edges"
+        )
+    deviation = np.abs(edges - (edges[0] + width * np.arange(n + 1))).max()
+    if deviation > rounding + 1e-9 * width:
+        raise ValueError("all bins must have the same width")
+    return float(width)
 
 
 def adaptive_smooth_from_samples(
@@ -704,18 +733,21 @@ def adaptive_smooth_from_samples(
         widths = np.concatenate([np.diff(e) for e in grid])
         if not np.all(np.isfinite(widths) & (widths > 0)):
             raise ValueError("bin edges must be finite and strictly increasing")
-        # equal up to rounding of the edges in their own precision
-        eps = max(
-            np.finfo(e.dtype if np.issubdtype(e.dtype, np.floating) else np.float64).eps
-            for e in given
-        )
-        scale = max(float(np.abs(e).max()) for e in grid)
-        if not np.allclose(widths, widths[0], rtol=1e-9, atol=8 * eps * scale):
+        axis_widths = [_nominal_bin_width(e, g) for e, g in zip(grid, given)]
+        w = float(np.mean(axis_widths))
+        if not np.allclose(axis_widths, w, rtol=1e-6, atol=0):
             raise ValueError("all bins must have the same width")
-        w = float(widths[0])
     shape = tuple(e.size - 1 for e in grid)
-    # centres as in BNT: start + (w/2 + k*w)
-    centres_1d = [e[0] + (w / 2 + w * np.arange(n)) for e, n in zip(grid, shape)]
+    # centres as in BNT: start + (w/2 + k*w), with each axis's width taken
+    # from its whole span so rounding of single edges does not accumulate
+    steps = (
+        [(e[-1] - e[0]) / n for e, n in zip(grid, shape)]
+        if edges is not None
+        else [w] * n_dims
+    )
+    centres_1d = [
+        e[0] + step * (0.5 + np.arange(n)) for e, step, n in zip(grid, steps, shape)
+    ]
     grids = np.meshgrid(*centres_1d, indexing="ij")
     centres = np.ascontiguousarray(np.stack([g.ravel() for g in grids], axis=1))
 

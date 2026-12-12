@@ -407,19 +407,65 @@ def test_silent_units_skip_the_disk_search(monkeypatch):
     seen = []
     kernel = smoothing._kernel
 
-    def spy(spk, *args):
-        seen.append(spk.shape[0])
-        return kernel(spk, *args)
+    def spy(spk, units, *args):
+        seen.append(units.tolist())
+        return kernel(spk, units, *args)
 
     monkeypatch.setattr(smoothing, "_kernel", spy)
     occ = np.ones((6, 6))
     spk = np.zeros((3, 6, 6))
     spk[1, 2, 3] = 5
     res = adaptive_smooth(spk, occ, alpha=1, return_details=True)
-    assert seen == [1]
+    assert seen == [[1]]
     np.testing.assert_array_equal(res.rate[[0, 2]], 0)
     assert np.isnan(res.radius[[0, 2]]).all()
     np.testing.assert_allclose(res.rate[1], adaptive_smooth(spk[1], occ, alpha=1))
     seen.clear()
     adaptive_smooth(np.zeros((2, 6, 6)), occ)
     assert seen == []
+
+
+@pytest.mark.parametrize(
+    "shape, radius, built",
+    [
+        ((1, 1, 10_000_000), 10_000_000, False),  # refused before the axis exists
+        ((1, 1, 3_000_000), 400_000, True),  # one run of 800k offsets
+        ((3_000_000, 1, 1), 400_000, True),
+        ((5, 1, 600_000), 300_000, False),
+    ],
+)
+def test_long_single_axis_maps_stay_within_budget(shape, radius, built, monkeypatch):
+    from neuro_py.tuning import smoothing
+
+    budget = 64 * 2**20
+    monkeypatch.setattr(smoothing, "_OFFSET_BUILD_BYTES", budget)
+    monkeypatch.setattr(smoothing, "_OFFSET_CHUNK_ENTRIES", 2**16)
+    monkeypatch.setattr(smoothing, "_offset_cache", smoothing.OrderedDict())
+    circ = (False, False, False)
+    call = lambda: smoothing._disk_offsets(shape, circ, radius)  # noqa: E731
+    if built:
+        assert _peak_bytes(call) <= budget
+        offsets, cut = call()
+        long_axis = int(np.argmax(shape))
+        expected = np.arange(-radius, radius + 1)
+        expected = expected[np.argsort(np.abs(expected), kind="stable")]
+        # sorted by distance, ties (-k, +k) in increasing order
+        np.testing.assert_array_equal(offsets[:, long_axis], expected)
+        np.testing.assert_array_equal(cut, 1 + 2 * np.arange(1, radius + 1))
+    else:
+        assert _peak_bytes(call, raises="MiB") < 2**20
+
+
+def test_active_units_are_smoothed_in_place():
+    """No second set of output arrays, nor a copy of the active units' counts."""
+    rng = np.random.default_rng(0)
+    occ = rng.uniform(0.1, 1, (100, 100))
+    spk = rng.poisson(1, (100, 100, 100)).astype(float)
+    spk[5] = 0
+    adaptive_smooth(spk[:2], occ, return_details=True)  # compile, cache offsets
+    # a float64 copy of the counts and four outputs
+    peak = _peak_bytes(lambda: adaptive_smooth(spk, occ, return_details=True))
+    assert peak < 5.5 * spk.nbytes
+    rate = adaptive_smooth(spk, occ)
+    np.testing.assert_array_equal(rate[[0, 7]], adaptive_smooth(spk[[0, 7]], occ))
+    np.testing.assert_array_equal(rate[5], 0)

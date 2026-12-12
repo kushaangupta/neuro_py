@@ -259,3 +259,29 @@ def test_float32_edges_are_accepted(session2d):
     with pytest.raises(ValueError, match="same width"):
         adaptive_smooth_from_samples(pos, spikes[:1], fs=FS,
                                      edges=[np.r_[edges32[0][:-1], np.float32(107)]] * 2)
+
+
+def test_float32_grid_does_not_drift_with_the_origin():
+    """Bin centres come from the whole span, not from the first bin's width."""
+    rng = np.random.default_rng(0)
+    rel = rng.uniform(0, 100, (3000, 1))
+    spk = rng.normal(80, 2, (300, 1))
+    grid = np.linspace(0, 100, 1001)
+    ref = adaptive_smooth_from_samples(rel, spk, fs=50, edges=[grid], alpha=20)
+    origin = 1000.0
+    res = adaptive_smooth_from_samples(origin + rel, origin + spk, fs=50, alpha=20,
+                                       edges=[(origin + grid).astype(np.float32)])
+    np.testing.assert_array_equal(res.rate, ref.rate)
+    np.testing.assert_array_equal(res.radius, ref.radius)
+
+
+def test_edges_too_coarse_for_their_bins_are_rejected():
+    pos = np.array([[1e5 + 50.0]])
+    edges32 = (1e5 + np.linspace(0, 100, 1001)).astype(np.float32)
+    with pytest.raises(ValueError, match="float64 edges"):
+        adaptive_smooth_from_samples(pos, pos, fs=50, edges=[edges32])
+    # unequal bins far from the origin are not mistaken for rounding
+    for dtype in (np.float64, np.float32):
+        edges = np.array([1e5, 1e5 + 0.25, 1e5 + 1.25], dtype=dtype)
+        with pytest.raises(ValueError, match="same width|float64 edges"):
+            adaptive_smooth_from_samples(pos, pos, fs=50, edges=[edges])
