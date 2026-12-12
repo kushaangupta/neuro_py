@@ -53,14 +53,37 @@ def _constant_maps(tc: Any) -> NDArray[np.bool_]:
     return np.all(rate == rate[:, :1], axis=1)
 
 
+def _mark_silent_units(tc: Any, silent: NDArray[np.bool_]) -> None:
+    """Record which units had no spikes in their map, by unit ID."""
+    ids = np.atleast_1d(tc.unit_ids)
+    setattr(tc, "_silent_unit_ids", tuple(ids[silent].tolist()))
+
+
+def _silent_units(tc: Any) -> NDArray[np.bool_]:
+    """Units recorded by ``_mark_silent_units``, in ``tc``'s current order."""
+    ids = getattr(tc, "_silent_unit_ids", ())
+    return np.isin(np.atleast_1d(tc.unit_ids), ids)
+
+
+def _uninformative_maps(tc: Any) -> NDArray[np.bool_]:
+    """Units whose map cannot carry spatial information.
+
+    Either no spike entered the map (a background rate and dwell mask can
+    still make such a map vary), or the rate is the same in every visited
+    bin.
+    """
+    return _silent_units(tc) | _constant_maps(tc)
+
+
 def _spatial_information(tc: Any) -> NDArray[np.float64]:
     """Spatial information (bits/spike) without changing ``tc``.
 
-    A map that is constant over the visited bins carries no information; it
-    is set to exactly 0 rather than the rounding error nelpy returns.
+    Maps without spikes or constant over the visited bins carry no
+    information; they get exactly 0 rather than what nelpy computes from the
+    background rate, the dwell mask or rounding error.
     """
     info = _map_metric(tc, "spatial_information")
-    info[_constant_maps(tc)] = 0.0
+    info[_uninformative_maps(tc)] = 0.0
     return info
 
 
@@ -233,16 +256,21 @@ def _finish_ratemap(
     minbgrate: Union[int, float],
     min_duration: float,
     smooth_method: str,
-) -> None:
+) -> NDArray[np.bool_]:
     """Apply the background rate, then the minimum dwell time, in place.
 
     Every mapping path uses this, so they agree. Adaptive maps pool data over
     a disk, so low-occupancy bins keep their estimate (unvisited bins are
     already 0) and ``min_duration`` is not applied.
+
+    Returns the units whose map was all zero before the background rate,
+    i.e. no spike entered the map.
     """
+    silent = ~ratemap.reshape(ratemap.shape[0], -1).any(axis=1)
     _apply_background_rate(ratemap, occupancy, minbgrate, smooth_method)
     if smooth_method != "adaptive":
         _mask_low_dwell(ratemap, occupancy, min_duration)
+    return silent
 
 
 _SPATIALMAP_FALLBACKS = ("zero", "max_radius")
@@ -389,7 +417,9 @@ class NDimensionalBinner:
             occupancy = self._compute_occupancy_nd(pos_data, bin_edges)
             ratemap = self._compute_ratemap_nd(st_data, pos_data, occupancy, bin_edges)
 
-        _finish_ratemap(ratemap, occupancy, minbgrate, min_duration, smooth_method)
+        silent = _finish_ratemap(
+            ratemap, occupancy, minbgrate, min_duration, smooth_method
+        )
 
         # Create appropriate tuning curve object based on dimensions
         if n_dims == 1:
@@ -416,6 +446,7 @@ class NDimensionalBinner:
             tc = nel.TuningCurveND(ratemap=ratemap, ext_min=ext_min, ext_max=ext_max)
 
         tc._occupancy = occupancy
+        _mark_silent_units(tc, silent)
 
         # Apply smoothing if requested
         if (
@@ -1181,7 +1212,7 @@ class SpatialMap(NDimensionalBinner):
             occupancy = self.compute_occupancy_1d(pos_run)
             ratemap = self.compute_ratemap_1d(st_run, pos_run, occupancy)
 
-        _finish_ratemap(
+        silent = _finish_ratemap(
             ratemap, occupancy, self.minbgrate, self.min_duration, self.smooth_method
         )
 
@@ -1194,6 +1225,7 @@ class SpatialMap(NDimensionalBinner):
         )
 
         tc._occupancy = occupancy
+        _mark_silent_units(tc, silent)
 
         if (
             self.smooth_method == "gaussian"
@@ -1404,7 +1436,7 @@ class SpatialMap(NDimensionalBinner):
             occupancy = self.compute_occupancy_2d(pos_run)
             ratemap = self.compute_ratemap_2d(st_run, pos_run, occupancy)
 
-        _finish_ratemap(
+        silent = _finish_ratemap(
             ratemap, occupancy, self.minbgrate, self.min_duration, self.smooth_method
         )
 
@@ -1420,6 +1452,7 @@ class SpatialMap(NDimensionalBinner):
             ext_nx=ext_nx,
         )
         tc._occupancy = occupancy
+        _mark_silent_units(tc, silent)
 
         if (
             self.smooth_method == "gaussian"
@@ -1721,13 +1754,13 @@ class SpatialMap(NDimensionalBinner):
         _, pvalues, zscores = get_significant_events(
             _spatial_information(self.tc), np.array(shuffle_spatial_info)
         )
-        # a map that is constant over visited bins (e.g. all zero) is not
+        # a map without spikes, or constant over visited bins, is not
         # spatially informative, whatever the shuffles give
-        constant = _constant_maps(self.tc)
+        uninformative = _uninformative_maps(self.tc)
         pvalues = np.asarray(pvalues, dtype=float)
         zscores = np.asarray(zscores, dtype=float)
-        pvalues[constant] = 1.0
-        zscores[constant] = np.nan
+        pvalues[uninformative] = 1.0
+        zscores[uninformative] = np.nan
         self.spatial_information_pvalues = pvalues
         self.spatial_information_zscore = zscores
 

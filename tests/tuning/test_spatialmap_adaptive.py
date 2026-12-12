@@ -411,3 +411,35 @@ def test_mapping_paths_agree_with_background_rate_and_dwell_mask(kw, n_dims):
     if kw.get("tuning_curve_sigma") and not kw.get("smooth_before_division"):
         return  # smoothing after division spreads rates past the dwell mask
     np.testing.assert_array_equal(sm.tc.ratemap[unvisited], 0)  # floor, then mask
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        dict(tuning_curve_sigma=0),
+        dict(tuning_curve_sigma=0.5),
+        dict(tuning_curve_sigma=0.5, smooth_before_division=True),
+        dict(smooth_method="adaptive"),
+    ],
+)
+def test_silent_unit_with_background_rate_and_dwell_mask_is_not_significant(kw):
+    """The background rate and dwell mask make a silent unit's map vary."""
+    t = np.arange(0, 2.0, 1 / 300)
+    # mostly in bin 0; a visit to bin 1 shorter than min_duration
+    x = np.where((t > 1.0) & (t < 1.04), 1.5, 0.5)
+    pos = nel.AnalogSignalArray(data=x[None], timestamps=t, fs=300)
+    st = nel.SpikeTrainArray(
+        timestamps=[np.array([0.3, 0.7, 1.3]), np.array([])], fs=20000
+    )
+    sm = SpatialMap(pos, st, s_binsize=1, dim_minmax=[[0, 2]], speed_thres=0,
+                    minbgrate=0.1, min_duration=0.05, interpolate_dwell=True,
+                    n_shuff=50, parallel_shuff=False, **kw)
+    if "smooth_method" not in kw:  # the dwell mask makes the map vary
+        assert np.ptp(sm.tc.ratemap[1][sm.tc.occupancy > 0]) > 0
+    np.random.seed(0)
+    p = sm.shuffle_spatial_information()
+    assert p[1] == 1.0 and np.isnan(sm.spatial_information_zscore[1])
+    assert sm.spatial_information()[1] == 0.0
+    # the base-class path marks silent units too
+    tc_base, _ = sm.map_1d(use_base_class=True)
+    assert maps._spatial_information(tc_base)[1] == 0.0
