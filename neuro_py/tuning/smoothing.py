@@ -63,12 +63,15 @@ class AdaptiveSmoothResult(NamedTuple):
 
 
 # Memory for building one offset table. Each kept offset costs about 72 bytes
-# while the table is built (int32 offsets and int64 squared distances, their
-# per-slice pieces and concatenations, the sort order and the sorted copies);
-# the finished table keeps 12 bytes per offset. Larger disks need a smaller
-# max_radius or larger bins.
+# at the peak of the build (int32 offsets and int64 squared distances, the
+# sort order, column copies made by the sort and the sorted copies); the
+# finished table keeps 12 bytes per offset. Counting and filling work through
+# chunks of about _OFFSET_CHUNK_ENTRIES offsets, whose temporaries are part of
+# the budget. Larger disks need a smaller max_radius or larger bins.
 _OFFSET_BUILD_BYTES = 512 * 2**20
 _OFFSET_BYTES_PER_ENTRY = 72
+_OFFSET_CHUNK_ENTRIES = 2**20
+_OFFSET_CHUNK_BYTES_PER_ENTRY = 64
 # Finished tables are cached for repeated calls (e.g. shuffles) up to this total.
 _OFFSET_CACHE_BYTES = 64 * 2**20
 _offset_cache: "OrderedDict[Tuple[Any, ...], Tuple[NDArray[Any], NDArray[Any]]]" = (
@@ -125,17 +128,28 @@ def _disk_offsets(
         np.arange(max(low, -r_table), min(high, r_table) + 1, dtype=np.int64)
         for low, high in bounds
     ]
-    (lo2, hi2) = (int(axes[2][0]), int(axes[2][-1]))
+    # Work along the two shortest axes and run along the longest, so that
+    # per-pair arrays stay small whatever the map's orientation.
+    perm = sorted(range(3), key=lambda a: axes[a].size)
+    a0, a1, a2 = (axes[a] for a in perm)
+    lo2, hi2 = int(a2[0]), int(a2[-1])
+    rows = max(1, _OFFSET_CHUNK_ENTRIES // max(a1.size, 1))
 
-    # Count the offsets inside the disk without building them: for each pair
-    # of offsets along the first two axes, the third axis contributes a run.
-    rem = r2 - axes[0][:, None] ** 2 - axes[1][None, :] ** 2
-    inside = rem >= 0
-    k_max = _floor_sqrt(np.where(inside, rem, 0))
-    runs = np.minimum(hi2, k_max) - np.maximum(lo2, -k_max) + 1
-    n_offsets = int(np.where(inside, np.clip(runs, 0, None), 0).sum())
-    slice_bytes = axes[1].size * axes[2].size * 17 + rem.nbytes * 3
-    needed = n_offsets * _OFFSET_BYTES_PER_ENTRY + slice_bytes
+    def runs(i_vals: NDArray[Any]) -> Tuple[NDArray[Any], NDArray[Any]]:
+        """Start and length of the run of offsets along a2 for each (i, j)."""
+        rem = r2 - i_vals[:, None] ** 2 - a1[None, :] ** 2
+        k_max = _floor_sqrt(np.maximum(rem, 0))
+        first = np.maximum(lo2, -k_max)
+        length = np.where(rem >= 0, np.minimum(hi2, k_max) - first + 1, 0)
+        return first, np.maximum(length, 0)
+
+    n_offsets = 0
+    for s in range(0, a0.size, rows):
+        n_offsets += int(runs(a0[s : s + rows])[1].sum())
+    needed = (
+        n_offsets * _OFFSET_BYTES_PER_ENTRY
+        + _OFFSET_CHUNK_ENTRIES * _OFFSET_CHUNK_BYTES_PER_ENTRY
+    )
     if needed > _OFFSET_BUILD_BYTES:
         raise ValueError(
             f"a disk of radius {r_table} bins on a map of shape {shape} holds "
@@ -143,24 +157,40 @@ def _disk_offsets(
             f"(limit {_OFFSET_BUILD_BYTES / 2**20:,.0f} MiB); use a smaller "
             "max_radius or larger bins"
         )
-    del rem, inside, k_max, runs
 
-    d2_12 = axes[1][:, None] ** 2 + axes[2][None, :] ** 2  # int64
-    pieces, d2_pieces = [], []
-    for i in axes[0]:
-        j, k = np.nonzero(i * i + d2_12 <= r2)
-        if j.size:
-            piece = np.empty((j.size, 3), dtype=np.int32)
-            piece[:, 0] = i
-            piece[:, 1] = axes[1][j]
-            piece[:, 2] = axes[2][k]
-            pieces.append(piece)
-            d2_pieces.append(i * i + d2_12[j, k])
-    offsets = np.concatenate(pieces)
-    d2 = np.concatenate(d2_pieces)
-    del pieces, d2_pieces, d2_12
+    offsets = np.empty((n_offsets, 3), dtype=np.int32)
+    d2 = np.empty(n_offsets, dtype=np.int64)
+    filled = 0
+    for i in a0:
+        first, length = runs(np.array([i]))
+        first, length = first[0], length[0]
+        js = np.flatnonzero(length)
+        if not js.size:
+            continue
+        # split the pairs into groups whose runs add up to about one chunk
+        run_ends = np.cumsum(length[js])
+        splits = np.searchsorted(
+            run_ends,
+            np.arange(_OFFSET_CHUNK_ENTRIES, run_ends[-1], _OFFSET_CHUNK_ENTRIES),
+            side="right",
+        )
+        for j in np.split(js, splits):
+            n = int(length[j].sum())
+            if n == 0:
+                continue
+            run_start = np.cumsum(length[j]) - length[j]
+            k = np.repeat(first[j] - run_start, length[j]) + np.arange(n)
+            jj = np.repeat(a1[j], length[j])
+            block = np.empty((n, 3), dtype=np.int32)
+            block[:, perm[0]] = i
+            block[:, perm[1]] = jj
+            block[:, perm[2]] = k
+            offsets[filled : filled + n] = block
+            d2[filled : filled + n] = i * i + jj * jj + k * k
+            filled += n
     order = np.lexsort((offsets[:, 2], offsets[:, 1], offsets[:, 0], d2))
     offsets, d2 = np.ascontiguousarray(offsets[order]), d2[order]
+    del order
     radii = np.arange(1, r_table + 1, dtype=np.int64)
     cut = np.searchsorted(d2, radii * radii, side="right").astype(np.int64)
     offsets.setflags(write=False)
@@ -414,19 +444,27 @@ def adaptive_smooth(
     spk4 = np.ascontiguousarray(spk.reshape((spk.shape[0],) + shape3))
     out = [np.full(spk4.shape, np.nan) for _ in range(4)]
 
-    n_threads = numba.get_num_threads()
-    if not parallel:
-        numba.set_num_threads(1)
-    try:
-        _kernel(
-            spk4, occ3, alpha, offsets, cut, n_radii, circ3, _FALLBACKS[fallback], *out
-        )
-    finally:
-        numba.set_num_threads(n_threads)
+    # Units without spikes never meet the criterion, so their disks would
+    # grow to the largest radius in every bin; their estimate is exact anyway.
+    silent = spk4.reshape(spk4.shape[0], -1).sum(axis=1) == 0
+    active = np.flatnonzero(~silent)
+    if active.size:
+        part = [np.full((active.size,) + shape3, np.nan) for _ in range(4)]
+        n_threads = numba.get_num_threads()
+        if not parallel:
+            numba.set_num_threads(1)
+        try:
+            _kernel(
+                np.ascontiguousarray(spk4[active]), occ3, alpha, offsets, cut,
+                n_radii, circ3, _FALLBACKS[fallback], *part,
+            )
+        finally:
+            numba.set_num_threads(n_threads)
+        for whole, piece in zip(out, part):
+            whole[active] = piece
     rate, radius, sm_spk, sm_occ = out
 
     # units without spikes: exact estimate is 0 everywhere visited
-    silent = spk4.reshape(spk4.shape[0], -1).sum(axis=1) == 0
     if silent.any():
         visited = np.broadcast_to(occ3 > 0, spk4.shape[1:])
         for arr in (rate, sm_spk):
@@ -659,13 +697,20 @@ def adaptive_smooth_from_samples(
         edge_seq: List[ArrayLike] = (
             [edges] if isinstance(edges, np.ndarray) and edges.ndim == 1 else list(edges)
         )
-        grid = [np.asarray(e, dtype=np.float64) for e in edge_seq]
+        given = [np.asarray(e) for e in edge_seq]
+        grid = [np.asarray(e, dtype=np.float64) for e in given]
         if len(grid) != n_dims or any(e.ndim != 1 or e.size < 2 for e in grid):
             raise ValueError("edges must give one 1D array (>= 2 edges) per dimension")
         widths = np.concatenate([np.diff(e) for e in grid])
         if not np.all(np.isfinite(widths) & (widths > 0)):
             raise ValueError("bin edges must be finite and strictly increasing")
-        if not np.allclose(widths, widths[0], rtol=1e-9, atol=0):
+        # equal up to rounding of the edges in their own precision
+        eps = max(
+            np.finfo(e.dtype if np.issubdtype(e.dtype, np.floating) else np.float64).eps
+            for e in given
+        )
+        scale = max(float(np.abs(e).max()) for e in grid)
+        if not np.allclose(widths, widths[0], rtol=1e-9, atol=8 * eps * scale):
             raise ValueError("all bins must have the same width")
         w = float(widths[0])
     shape = tuple(e.size - 1 for e in grid)
@@ -681,9 +726,15 @@ def adaptive_smooth_from_samples(
         raise ValueError("max_radius must be at least 1 bin")
     # Beyond the radius whose disk reaches every sample from every centre, the
     # counts stop changing; those radii are handled in closed form below.
-    span = np.vstack([pos, centres])
+    span = np.vstack([pos, centres, *[sp for sp in spikes if sp.size]])
     diagonal = float(np.sqrt(((span.max(axis=0) - span.min(axis=0)) ** 2).sum()))
     r_table = max(1, min(n_radii, int(np.ceil(diagonal / w)) + 1))
+    if r_table * _SAMPLE_BYTES_PER_ELEMENT > _SAMPLE_CHUNK_BYTES:
+        raise ValueError(
+            f"positions span {r_table:,} bins, too many radii to compare within "
+            f"{_SAMPLE_CHUNK_BYTES / 2**20:,.0f} MiB; use a smaller max_radius or "
+            "larger bins"
+        )
     radii = np.arange(1, r_table + 1)
     radsq = (radii * w) ** 2
 

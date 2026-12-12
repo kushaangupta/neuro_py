@@ -351,3 +351,75 @@ def test_return_details_type():
 def test_invalid_inputs(kwargs, err):
     with pytest.raises(ValueError, match=err):
         adaptive_smooth(**kwargs)
+
+
+def _peak_bytes(fn, raises=None):
+    """Peak traced allocation of ``fn()``, which may be expected to raise."""
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        if raises is None:
+            fn()
+        else:
+            with pytest.raises(ValueError, match=raises):
+                fn()
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("shape", [(1, 4000, 4000), (4000, 4000, 1), (4000, 1, 4000)])
+def test_offset_build_stays_within_budget_in_any_orientation(shape, monkeypatch):
+    from neuro_py.tuning import smoothing
+
+    budget = 64 * 2**20
+    monkeypatch.setattr(smoothing, "_OFFSET_BUILD_BYTES", budget)
+    monkeypatch.setattr(smoothing, "_OFFSET_CHUNK_ENTRIES", 2**16)
+    monkeypatch.setattr(smoothing, "_offset_cache", smoothing.OrderedDict())
+    circ = (False, False, False)
+    # radius 400 holds ~503k offsets: built within the budget
+    peak = _peak_bytes(lambda: smoothing._disk_offsets(shape, circ, 400))
+    assert peak <= budget
+    offsets, cut = smoothing._disk_offsets(shape, circ, 400)
+    flat = [a for a in range(3) if shape[a] > 1]
+    ref, ref_cut = smoothing._disk_offsets((1, 4000, 4000), circ, 400)
+    np.testing.assert_array_equal(offsets[:, flat], ref[:, [1, 2]])
+    np.testing.assert_array_equal(cut, ref_cut)
+    # the default radius (2000) holds ~12.6M offsets: refused before building
+    peak = _peak_bytes(lambda: smoothing._disk_offsets(shape, circ, 2000), raises="MiB")
+    assert peak <= budget
+
+
+def test_sample_radius_table_is_bounded():
+    from neuro_py.tuning.smoothing import adaptive_smooth_from_samples
+
+    def call():
+        adaptive_smooth_from_samples(np.array([0.5, 1e8]), np.array([0.5]), fs=1,
+                                     edges=np.array([0.0, 1.0]), alpha=1, max_radius=1e8)
+
+    assert _peak_bytes(call, raises="positions span") < 64 * 2**20
+
+
+def test_silent_units_skip_the_disk_search(monkeypatch):
+    from neuro_py.tuning import smoothing
+
+    seen = []
+    kernel = smoothing._kernel
+
+    def spy(spk, *args):
+        seen.append(spk.shape[0])
+        return kernel(spk, *args)
+
+    monkeypatch.setattr(smoothing, "_kernel", spy)
+    occ = np.ones((6, 6))
+    spk = np.zeros((3, 6, 6))
+    spk[1, 2, 3] = 5
+    res = adaptive_smooth(spk, occ, alpha=1, return_details=True)
+    assert seen == [1]
+    np.testing.assert_array_equal(res.rate[[0, 2]], 0)
+    assert np.isnan(res.radius[[0, 2]]).all()
+    np.testing.assert_allclose(res.rate[1], adaptive_smooth(spk[1], occ, alpha=1))
+    seen.clear()
+    adaptive_smooth(np.zeros((2, 6, 6)), occ)
+    assert seen == []

@@ -1655,7 +1655,7 @@ class SpatialMap(NDimensionalBinner):
 
         def get_spatial_infos(
             pos_shuff: NDArray[Any], ts: NDArray[Any], dim: int
-        ) -> float:
+        ) -> NDArray[Any]:
             """Get spatial information for shuffled position data.
 
             Parameters
@@ -1669,8 +1669,8 @@ class SpatialMap(NDimensionalBinner):
 
             Returns
             -------
-            float
-                Spatial information calculated from the tuning curve.
+            np.ndarray
+                Spatial information of each unit's shuffled map.
             """
             # keep the sampling rate: inferred from timestamps it can differ
             # in the last digits, and occupancy (samples / fs) with it

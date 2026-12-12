@@ -239,3 +239,23 @@ def test_radii_beyond_full_coverage(session2d):
     huge = adaptive_smooth_from_samples(pos, spikes[:1], max_radius=1e8, **kw)
     _assert_same(huge.rate[0], ref)
     _assert_same(huge.radius[0], res.radius[0])
+
+
+def test_spikes_beyond_the_samples_count_towards_coverage():
+    # both spikes are inside the disk of radius 3, which meets the criterion
+    res = adaptive_smooth_from_samples(np.array([0.5]), np.array([0.5, 3.5]), fs=1,
+                                       edges=np.array([0.0, 1.0]), alpha=4, max_radius=5)
+    np.testing.assert_allclose(res.rate, [2.0])
+    np.testing.assert_allclose(res.radius, [3.0])
+
+
+def test_float32_edges_are_accepted(session2d):
+    pos, spikes = session2d
+    edges64 = [np.linspace(-5, 105, 34)] * 2  # steps of 10/3, inexact in float32
+    edges32 = [e.astype(np.float32) for e in edges64]
+    a = adaptive_smooth_from_samples(pos, spikes[:1], fs=FS, edges=edges64)
+    b = adaptive_smooth_from_samples(pos, spikes[:1], fs=FS, edges=edges32)
+    np.testing.assert_allclose(b.rate, a.rate, rtol=1e-5)
+    with pytest.raises(ValueError, match="same width"):
+        adaptive_smooth_from_samples(pos, spikes[:1], fs=FS,
+                                     edges=[np.r_[edges32[0][:-1], np.float32(107)]] * 2)
