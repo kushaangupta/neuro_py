@@ -17,6 +17,7 @@ from typing_extensions import override
 
 from neuro_py.stats.stats import get_significant_events
 from neuro_py.tuning import fields
+from neuro_py.tuning.smoothing import adaptive_smooth
 
 
 _DEFAULT_MIN_DURATION_S = 0.05
@@ -28,6 +29,62 @@ def _mask_low_dwell(
     # A sampling rate inferred from timestamps can put an equal dwell time
     # just below the cutoff due to floating-point roundoff.
     ratemap[:, occupancy < min_duration * (1 - 1e-9)] = 0
+
+
+def _map_metric(tc: Any, name: str) -> NDArray[np.float64]:
+    """A nelpy map metric (e.g. ``"spatial_information"``) computed on copies.
+
+    nelpy's metrics replace zero occupancy with machine epsilon in the array
+    they are given, which is the tuning curve's own occupancy.
+    """
+    ratemap = np.array(tc.ratemap, dtype=np.float64, copy=True)
+    occupancy = np.array(tc.occupancy, dtype=np.float64, copy=True)
+    return getattr(nel.utils, name)(ratemap=ratemap, Pi=occupancy)
+
+
+def _constant_maps(tc: Any) -> NDArray[np.bool_]:
+    """Units whose rate is the same in every visited bin, including all-zero maps."""
+    rate = np.asarray(tc.ratemap, dtype=np.float64)
+    rate = rate.reshape(rate.shape[0], -1)
+    visited = np.asarray(tc.occupancy).reshape(-1) > 0
+    rate = rate[:, visited]
+    if rate.shape[1] == 0:
+        return np.ones(rate.shape[0], dtype=bool)
+    return np.all(rate == rate[:, :1], axis=1)
+
+
+def _mark_silent_units(tc: Any, silent: NDArray[np.bool_]) -> None:
+    """Record which units had no spikes in their map, by unit ID."""
+    ids = np.atleast_1d(tc.unit_ids)
+    setattr(tc, "_silent_unit_ids", tuple(ids[silent].tolist()))
+
+
+def _silent_units(tc: Any) -> NDArray[np.bool_]:
+    """Units recorded by ``_mark_silent_units``, in ``tc``'s current order."""
+    ids = getattr(tc, "_silent_unit_ids", ())
+    return np.isin(np.atleast_1d(tc.unit_ids), ids)
+
+
+def _uninformative_maps(tc: Any) -> NDArray[np.bool_]:
+    """Units whose map cannot carry spatial information.
+
+    Either no spike entered the map (a background rate and dwell mask can
+    still make such a map vary), or the rate is the same in every visited
+    bin.
+    """
+    return _silent_units(tc) | _constant_maps(tc)
+
+
+def _spatial_information(tc: Any) -> NDArray[np.float64]:
+    """Spatial information (bits/spike) without changing ``tc``.
+
+    Maps without spikes or constant over the visited bins carry no
+    information; they get exactly 0 rather than what nelpy computes from the
+    background rate, the dwell mask or rounding error.
+    """
+    info = _map_metric(tc, "spatial_information")
+    info[_uninformative_maps(tc)] = 0.0
+    return info
 
 
 def _flat_spatial_bins(
@@ -163,17 +220,82 @@ def _spike_counts_to_rates(
     sigma: NDArray[Any] | None,
     mode: str,
 ) -> None:
+    # A spike can interpolate into a bin with no sampled dwell. Drop such
+    # counts: their time is missing from the occupancy, and smoothing would
+    # spread them into bins with measured dwell.
+    counts[:, occupancy == 0] = 0
     denominator = occupancy
     if occupancy.size and sigma is not None and np.any(sigma > 0):
-        # A spike can interpolate into a bin with no sampled dwell. Skip
-        # such counts so they do not spread into bins with measured dwell.
-        counts[:, occupancy == 0] = 0
         bin_widths = [(edges[-1] - edges[0]) / (len(edges) - 1) for edges in bin_edges]
         sigma_bins = tuple(sigma / bin_widths)
         denominator = gaussian_filter(occupancy, sigma=sigma_bins, mode=mode)
         gaussian_filter(counts, sigma=(0, *sigma_bins), mode=mode, output=counts)
         counts[:, denominator == 0] = 0
     np.divide(counts, denominator, where=denominator != 0, out=counts)
+
+
+def _apply_background_rate(
+    ratemap: NDArray[Any],
+    occupancy: NDArray[Any],
+    minbgrate: Union[int, float],
+    smooth_method: str,
+) -> None:
+    """Raise rates below ``minbgrate`` to it, in place.
+
+    Adaptive maps have no estimate in unvisited bins, which stay 0.
+    """
+    low = ratemap < minbgrate
+    if smooth_method == "adaptive":
+        low &= occupancy > 0
+    ratemap[low] = minbgrate
+
+
+def _finish_ratemap(
+    ratemap: NDArray[Any],
+    occupancy: NDArray[Any],
+    minbgrate: Union[int, float],
+    min_duration: float,
+    smooth_method: str,
+) -> NDArray[np.bool_]:
+    """Apply the background rate, then the minimum dwell time, in place.
+
+    Every mapping path uses this, so they agree. Adaptive maps pool data over
+    a disk, so low-occupancy bins keep their estimate (unvisited bins are
+    already 0) and ``min_duration`` is not applied.
+
+    Returns the units whose map was all zero before the background rate,
+    i.e. no spike entered the map.
+    """
+    silent = ~ratemap.reshape(ratemap.shape[0], -1).any(axis=1)
+    _apply_background_rate(ratemap, occupancy, minbgrate, smooth_method)
+    if smooth_method != "adaptive":
+        _mask_low_dwell(ratemap, occupancy, min_duration)
+    return silent
+
+
+_SPATIALMAP_FALLBACKS = ("zero", "max_radius")
+
+
+def _check_adaptive_fallback(fallback: Any) -> None:
+    if fallback not in _SPATIALMAP_FALLBACKS:
+        raise ValueError(
+            "adaptive_fallback must be 'zero' or 'max_radius' in SpatialMap, got "
+            f"{fallback!r}; use neuro_py.tuning.smoothing.adaptive_smooth "
+            "directly to keep NaN in bins that never meet the criterion"
+        )
+
+
+def _check_smooth_method(smooth_method: str, smooth_before_division: bool) -> None:
+    """Validate the smoothing method and its combination with other options."""
+    if smooth_method not in ("gaussian", "adaptive"):
+        raise ValueError(
+            f"smooth_method must be 'gaussian' or 'adaptive', got {smooth_method!r}"
+        )
+    if smooth_method == "adaptive" and smooth_before_division:
+        raise ValueError(
+            "smooth_before_division cannot be combined with smooth_method='adaptive', "
+            "which already smooths spike counts and occupancy separately"
+        )
 
 
 class NDimensionalBinner:
@@ -201,6 +323,8 @@ class NDimensionalBinner:
         smooth_mode: str = "reflect",
         smooth_before_division: bool = False,
         interpolate_dwell: bool = False,
+        smooth_method: str = "gaussian",
+        adaptive_kwargs: Optional[dict[str, Any]] = None,
     ) -> tuple[Any, NDArray[Any], NDArray[Any]]:
         """
         Create an N-dimensional tuning curve from spike and position data.
@@ -215,6 +339,7 @@ class NDimensionalBinner:
             List of bin edges for each dimension.
         min_duration : float, optional
             Minimum unsmoothed occupancy per bin, in seconds. Default is 0.05.
+            Not applied with ``smooth_method="adaptive"``.
         minbgrate : Union[int, float], optional
             Minimum background firing rate. Default is 0.
         tuning_curve_sigma : Optional[Union[int, float, List[Union[int, float]], np.ndarray]], optional
@@ -230,6 +355,16 @@ class NDimensionalBinner:
             linear path between position samples. By default, estimate occupancy
             by binning the position samples. The returned occupancy and minimum
             duration use unsmoothed dwell time for either estimate.
+        smooth_method : str, optional
+            "gaussian" (default) smooths with ``tuning_curve_sigma``;
+            "adaptive" applies adaptive smoothing (Skaggs et al., 1996) to the spike-count
+            and occupancy maps (see `neuro_py.tuning.smoothing.adaptive_smooth`)
+            and ignores ``tuning_curve_sigma``. Adaptive smoothing supports up
+            to 3 dimensions, needs spike trains and cannot be combined with
+            ``smooth_before_division``.
+        adaptive_kwargs : dict, optional
+            Keyword arguments for ``adaptive_smooth`` (``alpha``, ``max_radius``,
+            ``fallback``, ``parallel``) when ``smooth_method="adaptive"``.
 
         Notes
         -----
@@ -259,8 +394,14 @@ class NDimensionalBinner:
                     f"number of dimensions ({n_dims})"
                 )
 
+        _check_smooth_method(smooth_method, smooth_before_division)
+
         smooth_spikes = False
-        if (smooth_before_division or interpolate_dwell) and isinstance(
+        if smooth_method == "adaptive":
+            occupancy, ratemap = self._adaptive_spike_map(
+                st_data, pos_data, bin_edges, interpolate_dwell, adaptive_kwargs
+            )
+        elif (smooth_before_division or interpolate_dwell) and isinstance(
             st_data, nel.core._eventarray.SpikeTrainArray
         ):
             occupancy, ratemap = self._compute_spike_map(
@@ -276,11 +417,9 @@ class NDimensionalBinner:
             occupancy = self._compute_occupancy_nd(pos_data, bin_edges)
             ratemap = self._compute_ratemap_nd(st_data, pos_data, occupancy, bin_edges)
 
-        # Apply minimum background firing rate (before minimum duration check)
-        ratemap[ratemap < minbgrate] = minbgrate
-
-        # Apply minimum background occupancy (after minimum background firing rate)
-        _mask_low_dwell(ratemap, occupancy, min_duration)
+        silent = _finish_ratemap(
+            ratemap, occupancy, minbgrate, min_duration, smooth_method
+        )
 
         # Create appropriate tuning curve object based on dimensions
         if n_dims == 1:
@@ -307,10 +446,12 @@ class NDimensionalBinner:
             tc = nel.TuningCurveND(ratemap=ratemap, ext_min=ext_min, ext_max=ext_max)
 
         tc._occupancy = occupancy
+        _mark_silent_units(tc, silent)
 
         # Apply smoothing if requested
         if (
-            not smooth_spikes
+            smooth_method == "gaussian"
+            and not smooth_spikes
             and sigma_array is not None
             and np.any(sigma_array > 0)
             and hasattr(tc, "smooth")
@@ -380,6 +521,55 @@ class NDimensionalBinner:
             )
         return occupancy, ratemap
 
+    def _adaptive_spike_map(
+        self,
+        st_data: Union[nel.SpikeTrainArray, nel.AnalogSignalArray],
+        pos_data: Union[nel.AnalogSignalArray, nel.PositionArray],
+        bin_edges: List[NDArray[Any]],
+        interpolate_dwell: bool,
+        adaptive_kwargs: Optional[dict[str, Any]] = None,
+    ) -> tuple[NDArray[Any], NDArray[Any]]:
+        """Occupancy and adaptively smoothed rates (Hz) for N-dimensional bins."""
+        if not isinstance(st_data, nel.core._eventarray.SpikeTrainArray):
+            raise ValueError(
+                "smooth_method='adaptive' requires spike trains "
+                "(nelpy.SpikeTrainArray), not analog signals"
+            )
+        if interpolate_dwell:
+            occupancy, counts = _interpolated_spike_counts(st_data, pos_data, bin_edges)
+        else:
+            occupancy = self._compute_occupancy_nd(pos_data, bin_edges)
+            counts = self._compute_ratemap_nd(
+                st_data, pos_data, occupancy, bin_edges, normalize=False
+            )
+        return occupancy, self._adaptive_ratemap(
+            st_data, counts, occupancy, adaptive_kwargs
+        )
+
+    @staticmethod
+    def _adaptive_ratemap(
+        st_data: Union[nel.SpikeTrainArray, nel.AnalogSignalArray],
+        counts: NDArray[Any],
+        occupancy: NDArray[Any],
+        adaptive_kwargs: Optional[dict[str, Any]] = None,
+    ) -> NDArray[Any]:
+        """Adaptively smooth spike counts into rates (Hz); unvisited bins -> 0."""
+        if not isinstance(st_data, nel.core._eventarray.SpikeTrainArray):
+            raise ValueError(
+                "smooth_method='adaptive' requires spike trains "
+                "(nelpy.SpikeTrainArray), not analog signals"
+            )
+        kwargs = dict(adaptive_kwargs or {})
+        _check_adaptive_fallback(kwargs.get("fallback", "zero"))
+        # Spike positions are interpolated between position samples, so a spike
+        # can land in a bin without sampled dwell. Its time is missing from the
+        # occupancy, so drop it rather than let it inflate neighbouring bins
+        # (interpolate_dwell=True gives such bins their dwell along the path).
+        counts = np.where(occupancy > 0, counts, 0.0)
+        # With fallback "zero" or "max_radius", only unvisited bins are NaN.
+        rate = adaptive_smooth(counts, occupancy, **kwargs)
+        return np.nan_to_num(np.asarray(rate), nan=0.0)
+
     def _compute_ratemap_nd(
         self,
         st_data: Union[nel.SpikeTrainArray, nel.AnalogSignalArray],
@@ -388,6 +578,7 @@ class NDimensionalBinner:
         bin_edges: List[NDArray[Any]],
         sigma: NDArray[Any] | None = None,
         mode: str = "reflect",
+        normalize: bool = True,
     ) -> NDArray[Any]:
         """
         Compute N-dimensional ratemap.
@@ -406,6 +597,9 @@ class NDimensionalBinner:
             Gaussian widths in position units for smoothing before division.
         mode : str, optional
             Boundary mode for Gaussian smoothing.
+        normalize : bool, optional
+            If False, return spike counts per bin instead of rates (spike
+            trains only). Default True.
 
         Notes
         -----
@@ -497,7 +691,7 @@ class NDimensionalBinner:
 
         # Normalize by occupancy only for spike-train (counts -> rates).
         # Analog signals were binned as means already and should not be divided.
-        if isinstance(st_data, nel.core._eventarray.SpikeTrainArray):
+        if normalize and isinstance(st_data, nel.core._eventarray.SpikeTrainArray):
             _spike_counts_to_rates(ratemap, occupancy, bin_edges, sigma, mode)
 
         # Remove NaNs and infs
@@ -544,7 +738,9 @@ class SpatialMap(NDimensionalBinner):
         Mode for smoothing curve (str) reflect, constant, nearest, mirror, wrap. Default is "reflect".
     min_duration : float, optional
         Minimum unsmoothed occupancy per bin, in seconds. Default is 0.05,
-        equivalent to two position samples at 40 Hz.
+        equivalent to two position samples at 40 Hz. Not applied with
+        ``smooth_method="adaptive"``, where every visited bin is estimated from
+        the data in its disk.
     minbgrate : Union[int, float], optional
         Minimum firing rate for tuning curve; will set to this if lower. Default is 0.
     n_shuff : int, optional
@@ -572,7 +768,31 @@ class SpatialMap(NDimensionalBinner):
         linear path between position samples in each running epoch. Default
         is False, which estimates occupancy by binning position samples.
         The reported occupancy and `min_duration` use unsmoothed dwell time
-        in both cases.
+        in both cases. Also applies with ``smooth_method="adaptive"``.
+    smooth_method : str, optional
+        How to smooth the maps. "gaussian" (default) smooths with
+        ``tuning_curve_sigma``. "adaptive" uses adaptive smoothing (Skaggs et
+        al., 1996) of the spike-count and occupancy maps (see
+        `neuro_py.tuning.smoothing.adaptive_smooth`), in which
+        case ``tuning_curve_sigma`` and ``smooth_mode`` are ignored. Adaptive
+        smoothing needs spike trains (not analog signals), at most 3 dimensions,
+        equal bin sizes along every dimension and ``smooth_before_division=False``.
+        ``min_duration`` is not applied in adaptive mode; unvisited bins are 0.
+    adaptive_alpha : float, optional
+        Scaling parameter for adaptive smoothing, with occupancy in seconds
+        (larger = smoother). Default 200, equal to alpha = 10000 with
+        occupancy in 50 Hz position samples (Henriksen et al., 2010).
+    adaptive_max_radius : Optional[float], optional
+        Largest adaptive smoothing radius in bins. Default None
+        (half the largest map dimension).
+    adaptive_fallback : str, optional
+        Rate for visited bins that never meet the adaptive criterion: "zero"
+        (default) or "max_radius" (the estimate over the largest disk).
+        Unvisited bins are always 0 in the map. ``minbgrate`` applies to every
+        visited bin, so it also replaces the 0 of bins that fail the criterion.
+        Spikes in bins without sampled dwell time are dropped, as in the
+        Gaussian maps. For NaN in bins that never meet the criterion, call
+        `neuro_py.tuning.smoothing.adaptive_smooth` with ``fallback="nan"``.
 
     Attributes
     ----------
@@ -624,6 +844,11 @@ class SpatialMap(NDimensionalBinner):
     # Older serialized maps use these defaults on remapping.
     smooth_before_division: bool = False
     interpolate_dwell: bool = False
+    smooth_method: str = "gaussian"
+    adaptive_alpha: float = 200.0
+    adaptive_max_radius: Optional[float] = None
+    adaptive_fallback: str = "zero"
+    _adaptive_parallel: bool = True
 
     def __init__(
         self,
@@ -653,6 +878,10 @@ class SpatialMap(NDimensionalBinner):
         max_gap: float = 0.1,
         smooth_before_division: bool = False,
         interpolate_dwell: bool = False,
+        smooth_method: str = "gaussian",
+        adaptive_alpha: float = 200.0,
+        adaptive_max_radius: Optional[float] = None,
+        adaptive_fallback: str = "zero",
     ) -> None:
         # Initialize the parent class
         super().__init__()
@@ -665,6 +894,10 @@ class SpatialMap(NDimensionalBinner):
         self.smooth_mode = smooth_mode
         self.smooth_before_division = smooth_before_division
         self.interpolate_dwell = interpolate_dwell
+        self.smooth_method = smooth_method
+        self.adaptive_alpha = adaptive_alpha
+        self.adaptive_max_radius = adaptive_max_radius
+        self.adaptive_fallback = adaptive_fallback
         self.min_duration = min_duration
         self.minbgrate = minbgrate
         self.n_shuff = n_shuff
@@ -774,6 +1007,24 @@ class SpatialMap(NDimensionalBinner):
         if np.all(np.isnan(pos.data)):
             raise ValueError("Position data cannot contain all NaN values")
 
+        # validate smoothing options
+        _check_smooth_method(smooth_method, smooth_before_division)
+        if smooth_method == "adaptive":
+            if not isinstance(st, nel.core._eventarray.SpikeTrainArray):
+                raise ValueError(
+                    "smooth_method='adaptive' requires spike trains "
+                    "(nelpy.SpikeTrainArray), not analog signals"
+                )
+            if self.dim > 3:
+                raise ValueError("smooth_method='adaptive' supports at most 3 dimensions")
+            _check_adaptive_fallback(adaptive_fallback)
+            if not np.allclose(self.s_binsize_array, self.s_binsize_array[0]):
+                warnings.warn(
+                    "Adaptive smoothing measures its radius in bins; with unequal "
+                    "bin sizes the smoothing disk is stretched along some axes.",
+                    UserWarning,
+                )
+
         # Ensure max_gap is not smaller than the position sampling interval
         # (max_gap is in seconds; pos.fs is samples per second).
         # Use a small tolerance when computing the minimum allowed gap so
@@ -852,6 +1103,15 @@ class SpatialMap(NDimensionalBinner):
         # find place fields. Currently only collects metrics from peak field
         # self.find_fields()
 
+    def _adaptive_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for adaptive_smooth built from the instance settings."""
+        return dict(
+            alpha=self.adaptive_alpha,
+            max_radius=self.adaptive_max_radius,
+            fallback=self.adaptive_fallback,
+            parallel=self._adaptive_parallel,
+        )
+
     def map_1d(
         self,
         pos: Optional[Union[nel.AnalogSignalArray, nel.PositionArray]] = None,
@@ -917,11 +1177,26 @@ class SpatialMap(NDimensionalBinner):
                 smooth_mode=self.smooth_mode,
                 smooth_before_division=self.smooth_before_division,
                 interpolate_dwell=self.interpolate_dwell,
+                smooth_method=self.smooth_method,
+                adaptive_kwargs=self._adaptive_kwargs(),
             )
             return tc, st_run
 
         smooth_spikes = False
-        if (self.smooth_before_division or self.interpolate_dwell) and isinstance(
+        if self.smooth_method == "adaptive":
+            if self.interpolate_dwell:
+                occupancy, counts = _interpolated_spike_counts(
+                    st_run, pos_run, [self.x_edges]
+                )
+            else:
+                occupancy = self.compute_occupancy_1d(pos_run)
+                counts = self.compute_ratemap_1d(
+                    st_run, pos_run, occupancy, normalize=False
+                )
+            ratemap = self._adaptive_ratemap(
+                st_run, counts, occupancy, self._adaptive_kwargs()
+            )
+        elif (self.smooth_before_division or self.interpolate_dwell) and isinstance(
             st_run, nel.core._eventarray.SpikeTrainArray
         ):
             occupancy, ratemap = self._compute_spike_map(
@@ -937,12 +1212,9 @@ class SpatialMap(NDimensionalBinner):
             occupancy = self.compute_occupancy_1d(pos_run)
             ratemap = self.compute_ratemap_1d(st_run, pos_run, occupancy)
 
-        # enforce minimum background firing rate
-        # background firing rate of xx Hz
-        ratemap[ratemap < self.minbgrate] = self.minbgrate
-
-        # enforce minimum background occupancy
-        _mask_low_dwell(ratemap, occupancy, self.min_duration)
+        silent = _finish_ratemap(
+            ratemap, occupancy, self.minbgrate, self.min_duration, self.smooth_method
+        )
 
         # Nelpy reconstructs equally spaced bins from these endpoints. Use the
         # histogram extent, which may extend beyond a non-divisible x_max.
@@ -953,8 +1225,13 @@ class SpatialMap(NDimensionalBinner):
         )
 
         tc._occupancy = occupancy
+        _mark_silent_units(tc, silent)
 
-        if self.tuning_curve_sigma is not None and not smooth_spikes:
+        if (
+            self.smooth_method == "gaussian"
+            and self.tuning_curve_sigma is not None
+            and not smooth_spikes
+        ):
             if self.tuning_curve_sigma > 0:
                 tc.smooth(
                     sigma=self.tuning_curve_sigma, inplace=True, mode=self.smooth_mode
@@ -985,6 +1262,7 @@ class SpatialMap(NDimensionalBinner):
         st_run: Union[nel.SpikeTrainArray, nel.AnalogSignalArray],
         pos_run: Union[nel.AnalogSignalArray, nel.PositionArray],
         occupancy: NDArray[Any],
+        normalize: bool = True,
     ) -> NDArray[Any]:
         """Computes the ratemap for 1D data.
 
@@ -996,6 +1274,9 @@ class SpatialMap(NDimensionalBinner):
             Position data restricted to running epochs.
         occupancy : np.ndarray
             Occupancy values per bin.
+        normalize : bool, optional
+            If False, return spike counts per bin instead of rates (spike
+            trains only). Default True.
 
         Returns
         -------
@@ -1045,8 +1326,10 @@ class SpatialMap(NDimensionalBinner):
                     )
 
         # divide by occupancy only for spike-train (counts -> rates).
-        if isinstance(st_run, nel.core._eventarray.SpikeTrainArray):
+        if normalize and isinstance(st_run, nel.core._eventarray.SpikeTrainArray):
             np.divide(ratemap, occupancy, where=occupancy != 0, out=ratemap)
+            # spikes interpolated into bins without sampled dwell: no rate
+            ratemap[:, occupancy == 0] = 0
 
         # remove nans and infs
         bad_idx = np.isnan(ratemap) | np.isinf(ratemap)
@@ -1114,6 +1397,8 @@ class SpatialMap(NDimensionalBinner):
                 smooth_mode=self.smooth_mode,
                 smooth_before_division=self.smooth_before_division,
                 interpolate_dwell=self.interpolate_dwell,
+                smooth_method=self.smooth_method,
+                adaptive_kwargs=self._adaptive_kwargs(),
             )
             return tc, st_run
 
@@ -1122,7 +1407,20 @@ class SpatialMap(NDimensionalBinner):
         ext_nx, ext_ny = len(self.x_edges) - 1, len(self.y_edges) - 1
 
         smooth_spikes = False
-        if (self.smooth_before_division or self.interpolate_dwell) and isinstance(
+        if self.smooth_method == "adaptive":
+            if self.interpolate_dwell:
+                occupancy, counts = _interpolated_spike_counts(
+                    st_run, pos_run, [self.x_edges, self.y_edges]
+                )
+            else:
+                occupancy = self.compute_occupancy_2d(pos_run)
+                counts = self.compute_ratemap_2d(
+                    st_run, pos_run, occupancy, normalize=False
+                )
+            ratemap = self._adaptive_ratemap(
+                st_run, counts, occupancy, self._adaptive_kwargs()
+            )
+        elif (self.smooth_before_division or self.interpolate_dwell) and isinstance(
             st_run, nel.core._eventarray.SpikeTrainArray
         ):
             occupancy, ratemap = self._compute_spike_map(
@@ -1138,12 +1436,9 @@ class SpatialMap(NDimensionalBinner):
             occupancy = self.compute_occupancy_2d(pos_run)
             ratemap = self.compute_ratemap_2d(st_run, pos_run, occupancy)
 
-        # enforce minimum background occupancy
-        _mask_low_dwell(ratemap, occupancy, self.min_duration)
-
-        # enforce minimum background firing rate
-        # background firing rate of xx Hz
-        ratemap[ratemap < self.minbgrate] = self.minbgrate
+        silent = _finish_ratemap(
+            ratemap, occupancy, self.minbgrate, self.min_duration, self.smooth_method
+        )
 
         # Coordinate labels and physical smoothing widths must use the same
         # extent as the histograms, including bins extending past requested bounds.
@@ -1157,8 +1452,13 @@ class SpatialMap(NDimensionalBinner):
             ext_nx=ext_nx,
         )
         tc._occupancy = occupancy
+        _mark_silent_units(tc, silent)
 
-        if self.tuning_curve_sigma is not None and not smooth_spikes:
+        if (
+            self.smooth_method == "gaussian"
+            and self.tuning_curve_sigma is not None
+            and not smooth_spikes
+        ):
             if self.tuning_curve_sigma > 0:
                 tc.smooth(
                     sigma=self.tuning_curve_sigma, inplace=True, mode=self.smooth_mode
@@ -1191,6 +1491,7 @@ class SpatialMap(NDimensionalBinner):
         st_run: Union[nel.SpikeTrainArray, nel.AnalogSignalArray],
         pos_run: Union[nel.AnalogSignalArray, nel.PositionArray],
         occupancy: NDArray[Any],
+        normalize: bool = True,
     ) -> NDArray[Any]:
         """Computes the ratemap for 2D data.
 
@@ -1202,6 +1503,9 @@ class SpatialMap(NDimensionalBinner):
             Position data restricted to running epochs.
         occupancy : np.ndarray
             Occupancy values per bin.
+        normalize : bool, optional
+            If False, return spike counts per bin instead of rates (spike
+            trains only). Default True.
 
         Returns
         -------
@@ -1250,8 +1554,10 @@ class SpatialMap(NDimensionalBinner):
                     )
 
         # divide by occupancy only for spike-train (counts -> rates).
-        if isinstance(st_run, nel.core._eventarray.SpikeTrainArray):
+        if normalize and isinstance(st_run, nel.core._eventarray.SpikeTrainArray):
             np.divide(ratemap, occupancy, where=occupancy != 0, out=ratemap)
+            # spikes interpolated into bins without sampled dwell: no rate
+            ratemap[:, occupancy == 0] = 0
 
         bad_idx = np.isnan(ratemap) | np.isinf(ratemap)
         ratemap[bad_idx] = 0
@@ -1316,6 +1622,8 @@ class SpatialMap(NDimensionalBinner):
             smooth_mode=self.smooth_mode,
             smooth_before_division=self.smooth_before_division,
             interpolate_dwell=self.interpolate_dwell,
+            smooth_method=self.smooth_method,
+            adaptive_kwargs=self._adaptive_kwargs(),
         )
 
         return tc, st_run
@@ -1380,7 +1688,7 @@ class SpatialMap(NDimensionalBinner):
 
         def get_spatial_infos(
             pos_shuff: NDArray[Any], ts: NDArray[Any], dim: int
-        ) -> float:
+        ) -> NDArray[Any]:
             """Get spatial information for shuffled position data.
 
             Parameters
@@ -1394,22 +1702,23 @@ class SpatialMap(NDimensionalBinner):
 
             Returns
             -------
-            float
-                Spatial information calculated from the tuning curve.
+            np.ndarray
+                Spatial information of each unit's shuffled map.
             """
+            # keep the sampling rate: inferred from timestamps it can differ
+            # in the last digits, and occupancy (samples / fs) with it
             shuffled_pos: Any = nel.AnalogSignalArray(
                 data=pos_shuff,
                 timestamps=ts,
+                fs=pos_run.fs,
             )
             if dim == 1:
                 tc, _ = self.map_1d(shuffled_pos)
-                return tc.spatial_information()
             elif dim == 2:
                 tc, _ = self.map_2d(shuffled_pos)
-                return tc.spatial_information()
             else:
                 tc, _ = self.map_nd(shuffled_pos)
-                return tc.spatial_information()
+            return _spatial_information(tc)
 
         # Restrict position data to running epochs before creating shuffles so
         # the null distribution reflects the actual samples used for mapping
@@ -1422,26 +1731,38 @@ class SpatialMap(NDimensionalBinner):
         pos_data_shuff = create_shuffled_coordinates(pos_run.data, n_shuff=self.n_shuff)
 
         # construct tuning curves for each position shuffle
-        if self.parallel_shuff:
-            num_cores = min(multiprocessing.cpu_count(), len(pos_data_shuff))
-            shuffle_spatial_info = Parallel(n_jobs=num_cores)(
-                delayed(get_spatial_infos)(
-                    shuffled_pos, pos_run.abscissa_vals, self.dim
+        # (avoid nested numba threading inside joblib workers)
+        self._adaptive_parallel = not self.parallel_shuff
+        try:
+            if self.parallel_shuff:
+                num_cores = min(multiprocessing.cpu_count(), len(pos_data_shuff))
+                shuffle_spatial_info = Parallel(n_jobs=num_cores)(
+                    delayed(get_spatial_infos)(
+                        shuffled_pos, pos_run.abscissa_vals, self.dim
+                    )
+                    for shuffled_pos in pos_data_shuff
                 )
-                for shuffled_pos in pos_data_shuff
-            )
-        else:
-            shuffle_spatial_info = [
-                get_spatial_infos(shuffled_pos, pos_run.abscissa_vals, self.dim)
-                for shuffled_pos in pos_data_shuff
-            ]
+            else:
+                shuffle_spatial_info = [
+                    get_spatial_infos(shuffled_pos, pos_run.abscissa_vals, self.dim)
+                    for shuffled_pos in pos_data_shuff
+                ]
+        finally:
+            self._adaptive_parallel = True
 
         # calculate p values for the obs vs null
-        _, self.spatial_information_pvalues, self.spatial_information_zscore = (
-            get_significant_events(
-                self.tc.spatial_information(), np.array(shuffle_spatial_info)
-            )
+        _, pvalues, zscores = get_significant_events(
+            _spatial_information(self.tc), np.array(shuffle_spatial_info)
         )
+        # a map without spikes, or constant over visited bins, is not
+        # spatially informative, whatever the shuffles give
+        uninformative = _uninformative_maps(self.tc)
+        pvalues = np.asarray(pvalues, dtype=float)
+        zscores = np.asarray(zscores, dtype=float)
+        pvalues[uninformative] = 1.0
+        zscores[uninformative] = np.nan
+        self.spatial_information_pvalues = pvalues
+        self.spatial_information_zscore = zscores
 
         return self.spatial_information_pvalues
 
@@ -1611,12 +1932,21 @@ class SpatialMap(NDimensionalBinner):
             firingRateMap["peak"] = self.tc.field_peak_rate.tolist()
 
         # store spatial metrics
-        firingRateMap["spatial_information"] = self.tc.spatial_information().tolist()
+        firingRateMap["spatial_information"] = _spatial_information(self.tc).tolist()
         if hasattr(self, "spatial_information_pvalues"):
             firingRateMap["spatial_information_pvalues"] = (
                 self.spatial_information_pvalues.tolist()
             )
-        firingRateMap["spatial_sparsity"] = self.tc.spatial_sparsity().tolist()
+        firingRateMap["spatial_sparsity"] = _map_metric(self.tc, "spatial_sparsity").tolist()
+
+        # store smoothing settings
+        firingRateMap["smooth_method"] = self.smooth_method
+        if self.smooth_method == "adaptive":
+            firingRateMap["adaptive_alpha"] = self.adaptive_alpha
+            firingRateMap["adaptive_max_radius"] = (
+                np.nan if self.adaptive_max_radius is None else self.adaptive_max_radius
+            )
+            firingRateMap["adaptive_fallback"] = self.adaptive_fallback
 
         # store position speed and timestamps
         if self.speed is None:
@@ -1740,21 +2070,23 @@ class SpatialMap(NDimensionalBinner):
     def normalize(self, **kwargs):
         return self.tc.normalize(**kwargs)
 
+    # nelpy's metrics overwrite unvisited occupancy in place; these leave
+    # ``tc`` unchanged (call them like nelpy's methods)
     @property
     def spatial_sparsity(self):
-        return self.tc.spatial_sparsity
+        return lambda: _map_metric(self.tc, "spatial_sparsity")
 
     @property
     def spatial_information(self):
-        return self.tc.spatial_information
+        return lambda: _spatial_information(self.tc)
 
     @property
     def information_rate(self):
-        return self.tc.information_rate
+        return lambda: _map_metric(self.tc, "information_rate")
 
     @property
     def spatial_selectivity(self):
-        return self.tc.spatial_selectivity
+        return lambda: _map_metric(self.tc, "spatial_selectivity")
 
     def __sub__(self, other):
         return self.tc.__sub__(other)

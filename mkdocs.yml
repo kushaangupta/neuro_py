@@ -173,6 +173,7 @@ nav:
     - util: reference/neuro_py/util/index.md
     - array: reference/neuro_py/util/array.md
 - Tutorials:
+  - Adaptive Smoothing: tutorials/adaptive_smoothing.md
   - Attractor Landscape: tutorials/attractor_landscape.md
   - Batch Analysis: tutorials/batch_analysis.md
   - Bias Correlation: tutorials/bias_correlation.md
