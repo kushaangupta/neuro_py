@@ -388,3 +388,26 @@ def test_map_metrics_and_shuffles_leave_occupancy_unchanged():
     # same values as nelpy's own metric on a copy
     expected = nel.utils.spatial_information(sm.tc.ratemap.copy(), Pi=occupancy.copy())
     np.testing.assert_allclose(sm.spatial_information(), expected)
+
+
+@pytest.mark.parametrize("n_dims", [1, 2])
+@pytest.mark.parametrize(
+    "kw",
+    [
+        dict(tuning_curve_sigma=3),
+        dict(tuning_curve_sigma=3, smooth_before_division=True),
+        dict(smooth_method="adaptive"),
+    ],
+)
+def test_mapping_paths_agree_with_background_rate_and_dwell_mask(kw, n_dims):
+    _, _, pos_asa, st = _data(n_dims)
+    sm = SpatialMap(pos_asa, st, s_binsize=4, speed_thres=0, minbgrate=0.5,
+                    min_duration=0.1, dim_minmax=[[-10, 110]] * n_dims, **kw)
+    mapper = sm.map_2d if n_dims == 2 else sm.map_1d
+    base, _ = mapper(use_base_class=True)
+    np.testing.assert_allclose(sm.tc.ratemap, base.ratemap, rtol=1e-12, atol=1e-12)
+    unvisited = np.broadcast_to(sm.tc.occupancy == 0, sm.tc.ratemap.shape)
+    assert unvisited.any()
+    if kw.get("tuning_curve_sigma") and not kw.get("smooth_before_division"):
+        return  # smoothing after division spreads rates past the dwell mask
+    np.testing.assert_array_equal(sm.tc.ratemap[unvisited], 0)  # floor, then mask

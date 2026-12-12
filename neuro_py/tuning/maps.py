@@ -227,6 +227,24 @@ def _apply_background_rate(
     ratemap[low] = minbgrate
 
 
+def _finish_ratemap(
+    ratemap: NDArray[Any],
+    occupancy: NDArray[Any],
+    minbgrate: Union[int, float],
+    min_duration: float,
+    smooth_method: str,
+) -> None:
+    """Apply the background rate, then the minimum dwell time, in place.
+
+    Every mapping path uses this, so they agree. Adaptive maps pool data over
+    a disk, so low-occupancy bins keep their estimate (unvisited bins are
+    already 0) and ``min_duration`` is not applied.
+    """
+    _apply_background_rate(ratemap, occupancy, minbgrate, smooth_method)
+    if smooth_method != "adaptive":
+        _mask_low_dwell(ratemap, occupancy, min_duration)
+
+
 _SPATIALMAP_FALLBACKS = ("zero", "max_radius")
 
 
@@ -371,14 +389,7 @@ class NDimensionalBinner:
             occupancy = self._compute_occupancy_nd(pos_data, bin_edges)
             ratemap = self._compute_ratemap_nd(st_data, pos_data, occupancy, bin_edges)
 
-        # Apply minimum background firing rate (before minimum duration check)
-        _apply_background_rate(ratemap, occupancy, minbgrate, smooth_method)
-
-        # Apply minimum background occupancy (after minimum background firing rate).
-        # Adaptive maps pool data over a disk, so low-occupancy bins keep their
-        # estimate (unvisited bins are already 0).
-        if smooth_method == "gaussian":
-            _mask_low_dwell(ratemap, occupancy, min_duration)
+        _finish_ratemap(ratemap, occupancy, minbgrate, min_duration, smooth_method)
 
         # Create appropriate tuning curve object based on dimensions
         if n_dims == 1:
@@ -1170,14 +1181,9 @@ class SpatialMap(NDimensionalBinner):
             occupancy = self.compute_occupancy_1d(pos_run)
             ratemap = self.compute_ratemap_1d(st_run, pos_run, occupancy)
 
-        # enforce minimum background firing rate
-        # background firing rate of xx Hz
-        _apply_background_rate(ratemap, occupancy, self.minbgrate, self.smooth_method)
-
-        # enforce minimum background occupancy (Gaussian only: adaptive maps pool
-        # data over a disk, so low-occupancy bins keep their estimate)
-        if self.smooth_method == "gaussian":
-            _mask_low_dwell(ratemap, occupancy, self.min_duration)
+        _finish_ratemap(
+            ratemap, occupancy, self.minbgrate, self.min_duration, self.smooth_method
+        )
 
         # Nelpy reconstructs equally spaced bins from these endpoints. Use the
         # histogram extent, which may extend beyond a non-divisible x_max.
@@ -1398,14 +1404,9 @@ class SpatialMap(NDimensionalBinner):
             occupancy = self.compute_occupancy_2d(pos_run)
             ratemap = self.compute_ratemap_2d(st_run, pos_run, occupancy)
 
-        # enforce minimum background occupancy (Gaussian only: adaptive maps pool
-        # data over a disk, so low-occupancy bins keep their estimate)
-        if self.smooth_method == "gaussian":
-            _mask_low_dwell(ratemap, occupancy, self.min_duration)
-
-        # enforce minimum background firing rate
-        # background firing rate of xx Hz
-        _apply_background_rate(ratemap, occupancy, self.minbgrate, self.smooth_method)
+        _finish_ratemap(
+            ratemap, occupancy, self.minbgrate, self.min_duration, self.smooth_method
+        )
 
         # Coordinate labels and physical smoothing widths must use the same
         # extent as the histograms, including bins extending past requested bounds.
