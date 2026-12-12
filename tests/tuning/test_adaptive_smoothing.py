@@ -200,9 +200,66 @@ def test_offsets_bounded_by_map_size():
 def test_huge_disk_is_refused_before_allocating():
     from neuro_py.tuning.smoothing import _disk_offsets
 
-    # a 1001-cube of candidates (10^9): the size check runs before any array
-    with pytest.raises(ValueError, match="candidate offsets"):
+    # sizes are counted before any table is built
+    with pytest.raises(ValueError, match="MiB"):
         _disk_offsets((1000, 1000, 1000), (False, False, False), 500)
+    # the cube at its default radius passed the earlier guard; ~14M offsets
+    with pytest.raises(ValueError, match="14,137,637 bin offsets"):
+        _disk_offsets((300, 300, 300), (False, False, False), 150)
+
+
+def test_offset_table_stops_where_disk_covers_map():
+    from neuro_py.tuning.smoothing import _disk_offsets
+
+    offsets, cut = _disk_offsets((1, 1, 1), (False, False, False), 10**8)
+    assert offsets.shape[0] == 1 and cut.tolist() == [1]
+    offsets, cut = _disk_offsets((1, 1, 4), (False, False, False), 50)
+    assert cut.size == 3  # offset 3 is the farthest bin
+    assert offsets.dtype == np.int32
+
+
+def test_long_1d_map_squares_offsets_without_overflow():
+    from neuro_py.tuning.smoothing import _disk_offsets
+
+    # offsets beyond 46,341 overflow int32 when squared
+    offsets, cut = _disk_offsets((1, 1, 120_001), (False, False, False), 60_000)
+    assert offsets.shape[0] == 120_001
+    assert cut[-1] == 120_001
+    assert np.all(np.diff(np.abs(offsets[:, 2].astype(np.int64))) >= 0)
+
+
+@pytest.mark.parametrize("circular", [False, True])
+def test_closed_form_radius_exact_integer_threshold(circular):
+    # 16 spikes, 4 s: sqrt is exact and alpha / (4 * 4) = 5 exactly. The disk
+    # covers the map by radius 3 (2 on the ring), so 5 comes from the closed form.
+    spk = np.array([0.0, 16.0, 0.0, 0.0])
+    res = adaptive_smooth(spk, np.ones(4), alpha=80.0, max_radius=6, circular=circular,
+                          return_details=True)
+    np.testing.assert_array_equal(res.radius, 5)
+    np.testing.assert_allclose(res.rate, 4.0)
+    rate, radius = brute_force(spk, np.ones(4), 80.0, max_radius=6, circular=circular)
+    _assert_same(res.rate, rate)
+    _assert_same(res.radius, radius)
+
+
+@pytest.mark.parametrize("fallback", ["zero", "max_radius"])
+def test_closed_form_radius_just_beyond_max_radius(fallback):
+    spk = np.array([0.0, 16.0, 0.0, 0.0])
+    alpha = np.nextafter(96.0, np.inf)  # needs a radius just over 6
+    res = adaptive_smooth(spk, np.ones(4), alpha=alpha, max_radius=6, fallback=fallback,
+                          return_details=True)
+    rate, radius = brute_force(spk, np.ones(4), alpha, max_radius=6, fallback=fallback)
+    _assert_same(res.rate, rate)
+    _assert_same(res.radius, radius)
+    if fallback == "max_radius":
+        np.testing.assert_array_equal(res.radius, 6)
+
+
+def test_singleton_map_with_huge_radius():
+    res = adaptive_smooth(np.array([16.0]), np.array([4.0]), alpha=16.0 * 1_234_567,
+                          max_radius=1e8, return_details=True)
+    assert res.radius[0] == 1_234_567
+    assert res.rate[0] == 4.0
 
 
 def test_single_map_and_stack_consistent():

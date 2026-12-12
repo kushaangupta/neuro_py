@@ -224,3 +224,18 @@ def test_chunked_matches_reference(session2d, monkeypatch):
         np.testing.assert_allclose(chunked.occupancy[u], pdf, rtol=1e-12)
     for a, b in zip(chunked[2:], whole[2:]):
         _assert_same(a, b)
+
+
+def test_radii_beyond_full_coverage(session2d):
+    pos, spikes = session2d
+    # a large alpha makes bins pass only after their disk holds every sample
+    kw = dict(fs=FS, bin_size=5, alpha=5e4)
+    res = adaptive_smooth_from_samples(pos, spikes[:1], max_radius=200, **kw)
+    ref = bnt_reference(pos, spikes[0], 5, 1 / FS, 5e4 * FS, n_radii=200)[0]
+    _assert_same(res.rate[0], ref)
+    late = np.nanmax(res.radius)
+    assert late > 17  # beyond the ~17-bin diagonal of the 12 x 12 map
+    # a huge maximum radius costs nothing extra and finds the same radii
+    huge = adaptive_smooth_from_samples(pos, spikes[:1], max_radius=1e8, **kw)
+    _assert_same(huge.rate[0], ref)
+    _assert_same(huge.radius[0], res.radius[0])

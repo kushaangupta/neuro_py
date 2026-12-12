@@ -6,7 +6,8 @@ positions as in the Behavioural Neurology Toolbox (BNT,
 ``+analyses/mapAdaptiveSmoothing.m``; ``adaptive_smooth_from_samples``).
 """
 
-from functools import lru_cache
+import math
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import numba
@@ -61,14 +62,30 @@ class AdaptiveSmoothResult(NamedTuple):
     smoothed_occupancy: NDArray[Any]
 
 
-# Largest bounding box of candidate offsets built in one table (about 0.5 GB
-# of temporaries). Larger disks need a smaller max_radius or bigger bins.
-_MAX_OFFSET_BOX = 50_000_000
+# Memory for building one offset table. Each kept offset costs about 72 bytes
+# while the table is built (int32 offsets and int64 squared distances, their
+# per-slice pieces and concatenations, the sort order and the sorted copies);
+# the finished table keeps 12 bytes per offset. Larger disks need a smaller
+# max_radius or larger bins.
+_OFFSET_BUILD_BYTES = 512 * 2**20
+_OFFSET_BYTES_PER_ENTRY = 72
+# Finished tables are cached for repeated calls (e.g. shuffles) up to this total.
+_OFFSET_CACHE_BYTES = 64 * 2**20
+_offset_cache: "OrderedDict[Tuple[Any, ...], Tuple[NDArray[Any], NDArray[Any]]]" = (
+    OrderedDict()
+)
 
 
-@lru_cache(maxsize=8)
+def _floor_sqrt(x: NDArray[Any]) -> NDArray[Any]:
+    """Exact floor of the square root of non-negative int64 values."""
+    r = np.floor(np.sqrt(x.astype(np.float64))).astype(np.int64)
+    r -= r * r > x  # undo float rounding up
+    r += (r + 1) * (r + 1) <= x  # or down
+    return r
+
+
 def _disk_offsets(
-    shape: Tuple[int, int, int], circular: Tuple[bool, bool, bool], n_radii: int
+    shape: Tuple[int, ...], circular: Tuple[bool, ...], n_radii: int
 ) -> Tuple[NDArray[Any], NDArray[Any]]:
     """Integer offsets within a disk of radius ``n_radii`` bins, sorted by distance.
 
@@ -77,45 +94,98 @@ def _disk_offsets(
     bin along a circular axis (``-(n - 1) // 2`` to ``n // 2``), so a disk
     wider than the circle counts each bin once.
 
+    The table stops at the radius that covers the whole map, ``len(cut)``,
+    which may be smaller than ``n_radii``: larger disks hold the same bins.
+    The number of offsets is counted, and the memory needed to build the
+    table checked against ``_OFFSET_BUILD_BYTES``, before anything is built.
+
     Returns
     -------
-    offsets : (n_offsets, 3) int64 array
-    cut : (n_radii,) int64 array; ``offsets[:cut[r - 1]]`` is the disk of radius r.
+    offsets : (n_offsets, 3) int32 array
+    cut : int64 array; ``offsets[:cut[r - 1]]`` is the disk of radius r.
     """
-    axes = []
+    key = (shape, circular, n_radii)
+    if key in _offset_cache:
+        _offset_cache.move_to_end(key)
+        return _offset_cache[key]
+    bounds = []
     for n, circ in zip(shape, circular):
         if circ:
             # one representative per bin; for even n, +n/2 stands for -n/2
             low, high = -((n - 1) // 2), n // 2
         else:
             low, high = -(n - 1), n - 1
-        axes.append(np.arange(max(low, -n_radii), min(high, n_radii) + 1))
-    box = int(np.prod([a.size for a in axes], dtype=np.float64))
-    if box > _MAX_OFFSET_BOX:
+        bounds.append((low, high))
+    # Python integers: no overflow however long the map
+    cover_sq = sum(max(low * low, high * high) for low, high in bounds)
+    r_cover = math.isqrt(cover_sq - 1) + 1 if cover_sq > 0 else 0  # ceil(sqrt)
+    r_table = max(1, min(n_radii, r_cover))
+    r2 = r_table * r_table
+    axes = [
+        np.arange(max(low, -r_table), min(high, r_table) + 1, dtype=np.int64)
+        for low, high in bounds
+    ]
+    (lo2, hi2) = (int(axes[2][0]), int(axes[2][-1]))
+
+    # Count the offsets inside the disk without building them: for each pair
+    # of offsets along the first two axes, the third axis contributes a run.
+    rem = r2 - axes[0][:, None] ** 2 - axes[1][None, :] ** 2
+    inside = rem >= 0
+    k_max = _floor_sqrt(np.where(inside, rem, 0))
+    runs = np.minimum(hi2, k_max) - np.maximum(lo2, -k_max) + 1
+    n_offsets = int(np.where(inside, np.clip(runs, 0, None), 0).sum())
+    slice_bytes = axes[1].size * axes[2].size * 17 + rem.nbytes * 3
+    needed = n_offsets * _OFFSET_BYTES_PER_ENTRY + slice_bytes
+    if needed > _OFFSET_BUILD_BYTES:
         raise ValueError(
-            f"a disk of radius {n_radii} bins on a map of shape {shape} needs "
-            f"{box:,} candidate offsets; use a smaller max_radius or larger bins"
+            f"a disk of radius {r_table} bins on a map of shape {shape} holds "
+            f"{n_offsets:,} bin offsets, needing about {needed / 2**20:,.0f} MiB "
+            f"(limit {_OFFSET_BUILD_BYTES / 2**20:,.0f} MiB); use a smaller "
+            "max_radius or larger bins"
         )
-    d2_box = (
-        axes[0][:, None, None] ** 2 + axes[1][None, :, None] ** 2 + axes[2][None, None, :] ** 2
-    )
-    idx = np.nonzero(d2_box <= n_radii**2)
-    offsets = np.stack([a[i] for a, i in zip(axes, idx)], axis=1).astype(np.int64)
-    d2 = d2_box[idx]
-    del d2_box
+    del rem, inside, k_max, runs
+
+    d2_12 = axes[1][:, None] ** 2 + axes[2][None, :] ** 2  # int64
+    pieces, d2_pieces = [], []
+    for i in axes[0]:
+        j, k = np.nonzero(i * i + d2_12 <= r2)
+        if j.size:
+            piece = np.empty((j.size, 3), dtype=np.int32)
+            piece[:, 0] = i
+            piece[:, 1] = axes[1][j]
+            piece[:, 2] = axes[2][k]
+            pieces.append(piece)
+            d2_pieces.append(i * i + d2_12[j, k])
+    offsets = np.concatenate(pieces)
+    d2 = np.concatenate(d2_pieces)
+    del pieces, d2_pieces, d2_12
     order = np.lexsort((offsets[:, 2], offsets[:, 1], offsets[:, 0], d2))
     offsets, d2 = np.ascontiguousarray(offsets[order]), d2[order]
-    radii = np.arange(1, n_radii + 1)
-    cut = np.searchsorted(d2, radii**2, side="right").astype(np.int64)
+    radii = np.arange(1, r_table + 1, dtype=np.int64)
+    cut = np.searchsorted(d2, radii * radii, side="right").astype(np.int64)
     offsets.setflags(write=False)
     cut.setflags(write=False)
+
+    size = offsets.nbytes + cut.nbytes
+    if size <= _OFFSET_CACHE_BYTES:
+        _offset_cache[key] = (offsets, cut)
+        total = sum(a.nbytes + b.nbytes for a, b in _offset_cache.values())
+        while total > _OFFSET_CACHE_BYTES:
+            _, (a, b) = _offset_cache.popitem(last=False)
+            total -= a.nbytes + b.nbytes
     return offsets, cut
 
 
 def _adaptive_kernel(
-    spk, occ, alpha, offsets, cut, circular, fallback, rate, radius, sm_spk, sm_occ
+    spk, occ, alpha, offsets, cut, max_radius, circular, fallback,
+    rate, radius, sm_spk, sm_occ,
 ):
-    """Numba kernel. ``spk``: (n_units, n0, n1, n2); ``occ``: (n0, n1, n2)."""
+    """Numba kernel. ``spk``: (n_units, n0, n1, n2); ``occ``: (n0, n1, n2).
+
+    ``cut`` covers radii up to the one whose disk holds the whole map; up to
+    ``max_radius`` the pooled counts then stay the same, so the first radius
+    meeting the criterion is found in closed form.
+    """
     n_units, n0, n1, n2 = spk.shape
     n_bins = n0 * n1 * n2
     n_radii = cut.shape[0]
@@ -165,6 +235,16 @@ def _adaptive_kernel(
                 sm_occ[u, i0, i1, i2] = n_sum / v_sum
                 passed = True
                 break
+        if not passed and max_radius > n_radii and s_sum > 0.0 and n_sum > 0.0:
+            # The criterion failed at n_radii, so the first passing radius is
+            # the smallest integer at least as large as alpha / (sqrt(s) * n).
+            r_pass = np.ceil(alpha / (np.sqrt(s_sum) * n_sum))
+            if r_pass <= max_radius:
+                rate[u, i0, i1, i2] = s_sum / n_sum
+                radius[u, i0, i1, i2] = r_pass
+                sm_spk[u, i0, i1, i2] = s_sum / v_sum
+                sm_occ[u, i0, i1, i2] = n_sum / v_sum
+                passed = True
         if not passed:
             if fallback == 0:
                 rate[u, i0, i1, i2] = 0.0
@@ -172,7 +252,7 @@ def _adaptive_kernel(
                 sm_occ[u, i0, i1, i2] = 0.0
             elif fallback == 2 and n_sum > 0.0:
                 rate[u, i0, i1, i2] = s_sum / n_sum
-                radius[u, i0, i1, i2] = n_radii
+                radius[u, i0, i1, i2] = max_radius
                 sm_spk[u, i0, i1, i2] = s_sum / v_sum
                 sm_occ[u, i0, i1, i2] = n_sum / v_sum
 
@@ -339,7 +419,7 @@ def adaptive_smooth(
         numba.set_num_threads(1)
     try:
         _kernel(
-            spk4, occ3, alpha, offsets, cut, circ3, _FALLBACKS[fallback], *out
+            spk4, occ3, alpha, offsets, cut, n_radii, circ3, _FALLBACKS[fallback], *out
         )
     finally:
         numba.set_num_threads(n_threads)
@@ -599,7 +679,12 @@ def adaptive_smooth_from_samples(
     n_radii = int(np.floor(max_radius))
     if n_radii < 1:
         raise ValueError("max_radius must be at least 1 bin")
-    radii = np.arange(1, n_radii + 1)
+    # Beyond the radius whose disk reaches every sample from every centre, the
+    # counts stop changing; those radii are handled in closed form below.
+    span = np.vstack([pos, centres])
+    diagonal = float(np.sqrt(((span.max(axis=0) - span.min(axis=0)) ** 2).sum()))
+    r_table = max(1, min(n_radii, int(np.ceil(diagonal / w)) + 1))
+    radii = np.arange(1, r_table + 1)
     radsq = (radii * w) ** 2
 
     alpha_samples = alpha * fs
@@ -610,7 +695,7 @@ def adaptive_smooth_from_samples(
     occ_out = np.empty_like(rate)
     # Cumulative counts are (bins, radii) matrices; process bin centres in
     # chunks so memory stays bounded on large grids.
-    chunk = max(1, _SAMPLE_CHUNK_BYTES // (_SAMPLE_BYTES_PER_ELEMENT * n_radii))
+    chunk = max(1, _SAMPLE_CHUNK_BYTES // (_SAMPLE_BYTES_PER_ELEMENT * r_table))
     for lo in range(0, centres.shape[0], chunk):
         sl = slice(lo, min(lo + chunk, centres.shape[0]))
         part = np.ascontiguousarray(centres[sl])
@@ -622,9 +707,19 @@ def adaptive_smooth_from_samples(
                 # same expression as BNT: r >= alpha / (n * sqrt(s))
                 ok = radii[None, :] >= alpha_samples / (n_cum * np.sqrt(s_cum))
             found = ok.any(axis=1)
-            first = np.where(found, ok.argmax(axis=1), n_radii - 1)
+            first = np.where(found, ok.argmax(axis=1), r_table - 1)
             n = n_cum[rows, first]
             s = s_cum[rows, first]
+            r_found = radii[first].astype(np.float64)
+            if n_radii > r_table:
+                # the criterion failed at r_table, so the first passing radius
+                # is the smallest integer >= alpha / (n * sqrt(s))
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    r_pass = np.ceil(alpha_samples / (n * np.sqrt(s)))
+                late = ~found & (n > 0) & (s > 0) & (r_pass <= n_radii)
+                found = found | late
+                r_found = np.where(late, r_pass, r_found)
+                r_found = np.where(found, r_found, float(n_radii))
             keep = found | (fallback == "max_radius")
             with np.errstate(divide="ignore", invalid="ignore"):
                 r_u = np.where(keep & (n > 0), s / (n / fs), np.nan)
@@ -633,7 +728,7 @@ def adaptive_smooth_from_samples(
             occ_u = np.where(keep, n / fs, 0.0)
             r_u[occ_u < min_time] = np.nan
             rate[u, sl] = r_u
-            radius[u, sl] = np.where(keep, radii[first], np.nan)
+            radius[u, sl] = np.where(keep, r_found, np.nan)
             spk_out[u, sl] = np.where(keep, s, 0.0)
             occ_out[u, sl] = occ_u
 
