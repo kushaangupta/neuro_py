@@ -31,6 +31,39 @@ def _mask_low_dwell(
     ratemap[:, occupancy < min_duration * (1 - 1e-9)] = 0
 
 
+def _map_metric(tc: Any, name: str) -> NDArray[np.float64]:
+    """A nelpy map metric (e.g. ``"spatial_information"``) computed on copies.
+
+    nelpy's metrics replace zero occupancy with machine epsilon in the array
+    they are given, which is the tuning curve's own occupancy.
+    """
+    ratemap = np.array(tc.ratemap, dtype=np.float64, copy=True)
+    occupancy = np.array(tc.occupancy, dtype=np.float64, copy=True)
+    return getattr(nel.utils, name)(ratemap=ratemap, Pi=occupancy)
+
+
+def _constant_maps(tc: Any) -> NDArray[np.bool_]:
+    """Units whose rate is the same in every visited bin, including all-zero maps."""
+    rate = np.asarray(tc.ratemap, dtype=np.float64)
+    rate = rate.reshape(rate.shape[0], -1)
+    visited = np.asarray(tc.occupancy).reshape(-1) > 0
+    rate = rate[:, visited]
+    if rate.shape[1] == 0:
+        return np.ones(rate.shape[0], dtype=bool)
+    return np.all(rate == rate[:, :1], axis=1)
+
+
+def _spatial_information(tc: Any) -> NDArray[np.float64]:
+    """Spatial information (bits/spike) without changing ``tc``.
+
+    A map that is constant over the visited bins carries no information; it
+    is set to exactly 0 rather than the rounding error nelpy returns.
+    """
+    info = _map_metric(tc, "spatial_information")
+    info[_constant_maps(tc)] = 0.0
+    return info
+
+
 def _flat_spatial_bins(
     positions: NDArray[np.float64],
     bin_edges: List[NDArray[Any]],
@@ -1633,19 +1666,20 @@ class SpatialMap(NDimensionalBinner):
             float
                 Spatial information calculated from the tuning curve.
             """
+            # keep the sampling rate: inferred from timestamps it can differ
+            # in the last digits, and occupancy (samples / fs) with it
             shuffled_pos: Any = nel.AnalogSignalArray(
                 data=pos_shuff,
                 timestamps=ts,
+                fs=pos_run.fs,
             )
             if dim == 1:
                 tc, _ = self.map_1d(shuffled_pos)
-                return tc.spatial_information()
             elif dim == 2:
                 tc, _ = self.map_2d(shuffled_pos)
-                return tc.spatial_information()
             else:
                 tc, _ = self.map_nd(shuffled_pos)
-                return tc.spatial_information()
+            return _spatial_information(tc)
 
         # Restrict position data to running epochs before creating shuffles so
         # the null distribution reflects the actual samples used for mapping
@@ -1678,11 +1712,18 @@ class SpatialMap(NDimensionalBinner):
             self._adaptive_parallel = True
 
         # calculate p values for the obs vs null
-        _, self.spatial_information_pvalues, self.spatial_information_zscore = (
-            get_significant_events(
-                self.tc.spatial_information(), np.array(shuffle_spatial_info)
-            )
+        _, pvalues, zscores = get_significant_events(
+            _spatial_information(self.tc), np.array(shuffle_spatial_info)
         )
+        # a map that is constant over visited bins (e.g. all zero) is not
+        # spatially informative, whatever the shuffles give
+        constant = _constant_maps(self.tc)
+        pvalues = np.asarray(pvalues, dtype=float)
+        zscores = np.asarray(zscores, dtype=float)
+        pvalues[constant] = 1.0
+        zscores[constant] = np.nan
+        self.spatial_information_pvalues = pvalues
+        self.spatial_information_zscore = zscores
 
         return self.spatial_information_pvalues
 
@@ -1852,12 +1893,12 @@ class SpatialMap(NDimensionalBinner):
             firingRateMap["peak"] = self.tc.field_peak_rate.tolist()
 
         # store spatial metrics
-        firingRateMap["spatial_information"] = self.tc.spatial_information().tolist()
+        firingRateMap["spatial_information"] = _spatial_information(self.tc).tolist()
         if hasattr(self, "spatial_information_pvalues"):
             firingRateMap["spatial_information_pvalues"] = (
                 self.spatial_information_pvalues.tolist()
             )
-        firingRateMap["spatial_sparsity"] = self.tc.spatial_sparsity().tolist()
+        firingRateMap["spatial_sparsity"] = _map_metric(self.tc, "spatial_sparsity").tolist()
 
         # store smoothing settings
         firingRateMap["smooth_method"] = self.smooth_method
@@ -1990,21 +2031,23 @@ class SpatialMap(NDimensionalBinner):
     def normalize(self, **kwargs):
         return self.tc.normalize(**kwargs)
 
+    # nelpy's metrics overwrite unvisited occupancy in place; these leave
+    # ``tc`` unchanged (call them like nelpy's methods)
     @property
     def spatial_sparsity(self):
-        return self.tc.spatial_sparsity
+        return lambda: _map_metric(self.tc, "spatial_sparsity")
 
     @property
     def spatial_information(self):
-        return self.tc.spatial_information
+        return lambda: _spatial_information(self.tc)
 
     @property
     def information_rate(self):
-        return self.tc.information_rate
+        return lambda: _map_metric(self.tc, "information_rate")
 
     @property
     def spatial_selectivity(self):
-        return self.tc.spatial_selectivity
+        return lambda: _map_metric(self.tc, "spatial_selectivity")
 
     def __sub__(self, other):
         return self.tc.__sub__(other)

@@ -307,3 +307,57 @@ def test_single_bin_map(data2d):
     assert sm.tc.ratemap.shape == (4, 1, 1)
     rates = [s.size / sm.tc.occupancy.sum() for s in sm.st_run.data]
     np.testing.assert_allclose(sm.tc.ratemap[:, 0, 0], rates, rtol=1e-9)
+
+
+# --------------------------------------------------- significance of flat maps
+def _line_session(spike_trains, **kw):
+    t = np.arange(101) / 50
+    pos = nel.AnalogSignalArray(data=[np.linspace(0.1, 2.9, 101)], timestamps=t, fs=50)
+    st = nel.SpikeTrainArray(timestamps=spike_trains, fs=20000)
+    kw = {"s_binsize": 1, "dim_minmax": [[0, 3]], "speed_thres": 0, "n_shuff": 100,
+          "parallel_shuff": False, **kw}
+    return SpatialMap(pos, st, **kw)
+
+
+def test_all_zero_adaptive_map_is_not_significant():
+    # two spikes never meet the criterion, so the map is zero everywhere
+    sm = _line_session([np.array([0.1, 0.2])], smooth_method="adaptive")
+    np.testing.assert_array_equal(sm.ratemap, 0)
+    np.random.seed(17)
+    np.testing.assert_array_equal(sm.shuffle_spatial_information(), [1.0])
+    assert np.isnan(sm.spatial_information_zscore).all()
+    np.testing.assert_array_equal(sm.spatial_information(), [0.0])
+
+
+@pytest.mark.parametrize("smooth_method", ["gaussian", "adaptive"])
+def test_silent_unit_is_not_significant(smooth_method):
+    active = np.sort(np.r_[np.linspace(0.1, 0.6, 40), np.linspace(1.5, 1.9, 5)])
+    sm = _line_session([active, np.array([])], smooth_method=smooth_method,
+                       s_binsize=0.5, adaptive_alpha=10)
+    np.random.seed(1)
+    p = sm.shuffle_spatial_information()
+    assert p[1] == 1.0 and np.isnan(sm.spatial_information_zscore[1])
+    assert p[0] < 1.0  # the active unit is still tested
+
+
+def test_constant_nonzero_map_is_not_significant():
+    # a single bin wide map: every visited bin has the same rate
+    sm = _line_session([np.linspace(0.05, 1.95, 30)], s_binsize=3)
+    np.random.seed(0)
+    np.testing.assert_array_equal(sm.shuffle_spatial_information(), [1.0])
+
+
+def test_map_metrics_and_shuffles_leave_occupancy_unchanged():
+    _, _, pos_asa, st = _data(2)
+    sm = SpatialMap(pos_asa, st, s_binsize=3, speed_thres=0, n_shuff=3,
+                    parallel_shuff=False, dim_minmax=[[-10, 110], [-10, 110]])
+    occupancy = sm.tc.occupancy.copy()
+    assert (occupancy == 0).any()  # unvisited bins nelpy would overwrite
+    for metric in (sm.spatial_information, sm.spatial_sparsity, sm.information_rate,
+                   sm.spatial_selectivity):
+        metric()
+    sm.shuffle_spatial_information()
+    np.testing.assert_array_equal(sm.tc.occupancy, occupancy)
+    # same values as nelpy's own metric on a copy
+    expected = nel.utils.spatial_information(sm.tc.ratemap.copy(), Pi=occupancy.copy())
+    np.testing.assert_allclose(sm.spatial_information(), expected)
