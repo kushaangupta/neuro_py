@@ -197,11 +197,12 @@ def _spike_counts_to_rates(
     sigma: NDArray[Any] | None,
     mode: str,
 ) -> None:
+    # A spike can interpolate into a bin with no sampled dwell. Drop such
+    # counts: their time is missing from the occupancy, and smoothing would
+    # spread them into bins with measured dwell.
+    counts[:, occupancy == 0] = 0
     denominator = occupancy
     if occupancy.size and sigma is not None and np.any(sigma > 0):
-        # A spike can interpolate into a bin with no sampled dwell. Skip
-        # such counts so they do not spread into bins with measured dwell.
-        counts[:, occupancy == 0] = 0
         bin_widths = [(edges[-1] - edges[0]) / (len(edges) - 1) for edges in bin_edges]
         sigma_bins = tuple(sigma / bin_widths)
         denominator = gaussian_filter(occupancy, sigma=sigma_bins, mode=mode)
@@ -1289,6 +1290,8 @@ class SpatialMap(NDimensionalBinner):
         # divide by occupancy only for spike-train (counts -> rates).
         if normalize and isinstance(st_run, nel.core._eventarray.SpikeTrainArray):
             np.divide(ratemap, occupancy, where=occupancy != 0, out=ratemap)
+            # spikes interpolated into bins without sampled dwell: no rate
+            ratemap[:, occupancy == 0] = 0
 
         # remove nans and infs
         bad_idx = np.isnan(ratemap) | np.isinf(ratemap)
@@ -1519,6 +1522,8 @@ class SpatialMap(NDimensionalBinner):
         # divide by occupancy only for spike-train (counts -> rates).
         if normalize and isinstance(st_run, nel.core._eventarray.SpikeTrainArray):
             np.divide(ratemap, occupancy, where=occupancy != 0, out=ratemap)
+            # spikes interpolated into bins without sampled dwell: no rate
+            ratemap[:, occupancy == 0] = 0
 
         bad_idx = np.isnan(ratemap) | np.isinf(ratemap)
         ratemap[bad_idx] = 0

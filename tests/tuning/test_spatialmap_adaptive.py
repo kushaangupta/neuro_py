@@ -262,6 +262,33 @@ def test_spikes_without_sampled_dwell_are_dropped():
     assert sm.tc.ratemap[0, 1] == 0
 
 
+@pytest.mark.parametrize("n_dims", [1, 2])
+@pytest.mark.parametrize(
+    "kw",
+    [
+        dict(tuning_curve_sigma=0),
+        dict(tuning_curve_sigma=10),
+        dict(tuning_curve_sigma=10, smooth_before_division=True),
+    ],
+)
+def test_gaussian_maps_drop_spikes_without_sampled_dwell(kw, n_dims):
+    pos, st, on_samples, _ = _jump_session()
+    if n_dims == 2:  # the same jumps on a 2D map one bin tall
+        pos = nel.AnalogSignalArray(data=np.vstack([pos.data, np.full(pos.n_samples, 5.0)]),
+                                    timestamps=pos.abscissa_vals, fs=FS)
+    common = dict(speed_thres=0, s_binsize=10, min_duration=0,
+                  dim_minmax=[[0, 30]] + [[0, 10]] * (n_dims - 1), **kw)
+    sm = SpatialMap(pos, st, **common)
+    assert np.ravel(sm.tc.occupancy)[1] == 0
+    only_sampled = SpatialMap(pos, nel.SpikeTrainArray(timestamps=[on_samples], fs=20000),
+                              **common)
+    np.testing.assert_allclose(sm.tc.ratemap, only_sampled.tc.ratemap)
+    for use_base_class in (False, True):
+        mapper = sm.map_2d if n_dims == 2 else sm.map_1d
+        tc, _ = mapper(use_base_class=use_base_class)
+        np.testing.assert_allclose(tc.ratemap, only_sampled.tc.ratemap)
+
+
 def test_interpolated_dwell_keeps_spikes_with_their_path_dwell():
     pos, st, on_samples, midway = _jump_session()
     sm = SpatialMap(pos, st, speed_thres=0, s_binsize=10, dim_minmax=[[0, 30]],
