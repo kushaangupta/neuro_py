@@ -17,7 +17,12 @@ from typing_extensions import override
 
 from neuro_py.stats.stats import get_significant_events
 from neuro_py.tuning import fields
-from neuro_py.tuning.smoothing import adaptive_smooth
+from neuro_py.tuning.smoothing import (
+    KernelBandwidthCVResult,
+    adaptive_smooth,
+    kernel_bandwidth_cv,
+    kernel_ratemap,
+)
 
 
 _DEFAULT_MIN_DURATION_S = 0.05
@@ -285,16 +290,46 @@ def _check_adaptive_fallback(fallback: Any) -> None:
         )
 
 
+_SMOOTH_METHODS = ("gaussian", "adaptive", "gaussian_cv")
+
+
 def _check_smooth_method(smooth_method: str, smooth_before_division: bool) -> None:
     """Validate the smoothing method and its combination with other options."""
-    if smooth_method not in ("gaussian", "adaptive"):
+    if smooth_method not in _SMOOTH_METHODS:
         raise ValueError(
-            f"smooth_method must be 'gaussian' or 'adaptive', got {smooth_method!r}"
+            "smooth_method must be 'gaussian', 'adaptive' or 'gaussian_cv', "
+            f"got {smooth_method!r}"
         )
     if smooth_method == "adaptive" and smooth_before_division:
         raise ValueError(
             "smooth_before_division cannot be combined with smooth_method='adaptive', "
             "which already smooths spike counts and occupancy separately"
+        )
+
+
+def _time_folds(support: nel.EpochArray, n_folds: int) -> List[nel.EpochArray]:
+    """Split ``support`` into ``n_folds`` consecutive pieces of equal total duration."""
+    intervals = support.merge().data
+    if intervals.size == 0:
+        return [nel.EpochArray(np.empty((0, 2))) for _ in range(n_folds)]
+    cumulative = np.r_[0.0, np.cumsum(intervals[:, 1] - intervals[:, 0])]
+    bounds = cumulative[-1] * np.arange(n_folds + 1) / n_folds
+    folds = []
+    for lo, hi in zip(bounds[:-1], bounds[1:]):
+        pieces = [
+            (start + max(lo, c0) - c0, start + min(hi, c1) - c0)
+            for (start, _), c0, c1 in zip(intervals, cumulative[:-1], cumulative[1:])
+            if min(hi, c1) > max(lo, c0)
+        ]
+        folds.append(nel.EpochArray(np.asarray(pieces, dtype=float).reshape(-1, 2)))
+    return folds
+
+
+def _check_spike_train(st_data: Any, smooth_method: str) -> None:
+    if not isinstance(st_data, nel.core._eventarray.SpikeTrainArray):
+        raise ValueError(
+            f"smooth_method={smooth_method!r} requires spike trains "
+            "(nelpy.SpikeTrainArray), not analog signals"
         )
 
 
@@ -306,6 +341,8 @@ class NDimensionalBinner:
     This class provides low-level functionality to create N-dimensional tuning curves
     by binning spike train or continuous data along multiple spatial or behavioral dimensions.
     """
+
+    cv_result: Optional[KernelBandwidthCVResult] = None
 
     def __init__(self):
         pass
@@ -325,6 +362,7 @@ class NDimensionalBinner:
         interpolate_dwell: bool = False,
         smooth_method: str = "gaussian",
         adaptive_kwargs: Optional[dict[str, Any]] = None,
+        cv_kwargs: Optional[dict[str, Any]] = None,
     ) -> tuple[Any, NDArray[Any], NDArray[Any]]:
         """
         Create an N-dimensional tuning curve from spike and position data.
@@ -361,10 +399,19 @@ class NDimensionalBinner:
             and occupancy maps (see `neuro_py.tuning.smoothing.adaptive_smooth`)
             and ignores ``tuning_curve_sigma``. Adaptive smoothing supports up
             to 3 dimensions, needs spike trains and cannot be combined with
-            ``smooth_before_division``.
+            ``smooth_before_division``. "gaussian_cv" smooths spike counts and
+            occupancy before division with a width chosen for each unit by
+            cross-validation (see `neuro_py.tuning.smoothing.kernel_bandwidth_cv`)
+            and ignores ``tuning_curve_sigma``; it needs spike trains. The
+            result is stored in ``cv_result``.
         adaptive_kwargs : dict, optional
             Keyword arguments for ``adaptive_smooth`` (``alpha``, ``max_radius``,
             ``fallback``, ``parallel``) when ``smooth_method="adaptive"``.
+        cv_kwargs : dict, optional
+            Options for ``smooth_method="gaussian_cv"``: ``n_folds`` (default
+            10 contiguous blocks of time), ``candidates`` (widths to compare, in
+            position units) and ``sigma`` (use these widths, one per unit,
+            instead of cross-validating).
 
         Notes
         -----
@@ -400,6 +447,10 @@ class NDimensionalBinner:
         if smooth_method == "adaptive":
             occupancy, ratemap = self._adaptive_spike_map(
                 st_data, pos_data, bin_edges, interpolate_dwell, adaptive_kwargs
+            )
+        elif smooth_method == "gaussian_cv":
+            occupancy, ratemap = self._cv_spike_map(
+                st_data, pos_data, bin_edges, interpolate_dwell, smooth_mode, cv_kwargs
             )
         elif (smooth_before_division or interpolate_dwell) and isinstance(
             st_data, nel.core._eventarray.SpikeTrainArray
@@ -530,21 +581,71 @@ class NDimensionalBinner:
         adaptive_kwargs: Optional[dict[str, Any]] = None,
     ) -> tuple[NDArray[Any], NDArray[Any]]:
         """Occupancy and adaptively smoothed rates (Hz) for N-dimensional bins."""
-        if not isinstance(st_data, nel.core._eventarray.SpikeTrainArray):
-            raise ValueError(
-                "smooth_method='adaptive' requires spike trains "
-                "(nelpy.SpikeTrainArray), not analog signals"
-            )
-        if interpolate_dwell:
-            occupancy, counts = _interpolated_spike_counts(st_data, pos_data, bin_edges)
-        else:
-            occupancy = self._compute_occupancy_nd(pos_data, bin_edges)
-            counts = self._compute_ratemap_nd(
-                st_data, pos_data, occupancy, bin_edges, normalize=False
-            )
+        _check_spike_train(st_data, "adaptive")
+        occupancy, counts = self._occupancy_and_counts(
+            st_data, pos_data, bin_edges, interpolate_dwell
+        )
         return occupancy, self._adaptive_ratemap(
             st_data, counts, occupancy, adaptive_kwargs
         )
+
+    def _occupancy_and_counts(
+        self,
+        st_data: nel.SpikeTrainArray,
+        pos_data: Union[nel.AnalogSignalArray, nel.PositionArray],
+        bin_edges: List[NDArray[Any]],
+        interpolate_dwell: bool,
+    ) -> tuple[NDArray[Any], NDArray[Any]]:
+        """Unsmoothed dwell time (s) and spike counts for N-dimensional bins."""
+        if interpolate_dwell:
+            return _interpolated_spike_counts(st_data, pos_data, bin_edges)
+        shape = tuple(len(edges) - 1 for edges in bin_edges)
+        if pos_data.isempty:
+            return np.zeros(shape), np.zeros((st_data.n_units, *shape))
+        occupancy = self._compute_occupancy_nd(pos_data, bin_edges)
+        counts = self._compute_ratemap_nd(
+            st_data, pos_data, occupancy, bin_edges, normalize=False
+        )
+        return occupancy, counts
+
+    def _cv_spike_map(
+        self,
+        st_data: Union[nel.SpikeTrainArray, nel.AnalogSignalArray],
+        pos_data: Union[nel.AnalogSignalArray, nel.PositionArray],
+        bin_edges: List[NDArray[Any]],
+        interpolate_dwell: bool,
+        mode: str,
+        cv_kwargs: Optional[dict[str, Any]] = None,
+    ) -> tuple[NDArray[Any], NDArray[Any]]:
+        """Occupancy and kernel rate maps (Hz) with cross-validated widths.
+
+        The widths are chosen from contiguous blocks of ``pos_data``'s support
+        and stored in ``self.cv_result``, unless ``cv_kwargs["sigma"]`` gives them.
+        """
+        _check_spike_train(st_data, "gaussian_cv")
+        options = dict(cv_kwargs or {})
+        n_folds = options.get("n_folds", 10)
+        occupancy, counts = self._occupancy_and_counts(
+            st_data, pos_data, bin_edges, interpolate_dwell
+        )
+        bin_size = [(edges[-1] - edges[0]) / (len(edges) - 1) for edges in bin_edges]
+        sigma = options.get("sigma")
+        if sigma is None:
+            folds = [
+                self._occupancy_and_counts(
+                    st_data[fold], pos_data[fold], bin_edges, interpolate_dwell
+                )
+                for fold in _time_folds(pos_data.support, n_folds)
+            ]
+            self.cv_result = kernel_bandwidth_cv(
+                np.stack([c for _, c in folds]),
+                np.stack([o for o, _ in folds]),
+                bin_size,
+                options.get("candidates"),
+                mode,
+            )
+            sigma = self.cv_result.sigma
+        return occupancy, kernel_ratemap(counts, occupancy, sigma, bin_size, mode)
 
     @staticmethod
     def _adaptive_ratemap(
@@ -554,11 +655,7 @@ class NDimensionalBinner:
         adaptive_kwargs: Optional[dict[str, Any]] = None,
     ) -> NDArray[Any]:
         """Adaptively smooth spike counts into rates (Hz); unvisited bins -> 0."""
-        if not isinstance(st_data, nel.core._eventarray.SpikeTrainArray):
-            raise ValueError(
-                "smooth_method='adaptive' requires spike trains "
-                "(nelpy.SpikeTrainArray), not analog signals"
-            )
+        _check_spike_train(st_data, "adaptive")
         kwargs = dict(adaptive_kwargs or {})
         _check_adaptive_fallback(kwargs.get("fallback", "zero"))
         # Spike positions are interpolated between position samples, so a spike
@@ -778,6 +875,12 @@ class SpatialMap(NDimensionalBinner):
         smoothing needs spike trains (not analog signals), at most 3 dimensions,
         equal bin sizes along every dimension and ``smooth_before_division=False``.
         ``min_duration`` is not applied in adaptive mode; unvisited bins are 0.
+        "gaussian_cv" smooths spike counts and occupancy before division with
+        a Gaussian whose width is chosen separately for each unit by
+        cross-validation over ``cv_folds`` contiguous blocks of running time
+        (see `neuro_py.tuning.smoothing.kernel_bandwidth_cv`); the chosen
+        widths are in ``cv_sigma``. ``tuning_curve_sigma`` is ignored and spike
+        trains are required.
     adaptive_alpha : float, optional
         Scaling parameter for adaptive smoothing, with occupancy in seconds
         (larger = smoother). Default 200, equal to alpha = 10000 with
@@ -793,6 +896,13 @@ class SpatialMap(NDimensionalBinner):
         Spikes in bins without sampled dwell time are dropped, as in the
         Gaussian maps. For NaN in bins that never meet the criterion, call
         `neuro_py.tuning.smoothing.adaptive_smooth` with ``fallback="nan"``.
+    cv_folds : int, optional
+        Number of contiguous blocks of running time used to choose the widths
+        with ``smooth_method="gaussian_cv"``. Default 10.
+    cv_sigmas : array_like, optional
+        Candidate widths, in position units, for ``smooth_method="gaussian_cv"``.
+        Default None: 30 log-spaced widths from half the smallest bin size to
+        the largest extent of the map.
 
     Attributes
     ----------
@@ -806,6 +916,12 @@ class SpatialMap(NDimensionalBinner):
         Speed data.
     run_epochs : nelpy.EpochArray
         Running epochs.
+    cv_sigma : Optional[np.ndarray]
+        With ``smooth_method="gaussian_cv"``, the width chosen for each unit
+        (NaN for units without running spikes); otherwise None.
+    cv_result : Optional[KernelBandwidthCVResult]
+        With ``smooth_method="gaussian_cv"``, the widths, candidates and
+        cross-validation scores; otherwise None.
     _min_allowed_gap : float
         Computed minimum allowed value for `max_gap` (seconds). This is
         calculated as (1/pos.fs) * (1 + tol) and is used when a user
@@ -849,6 +965,10 @@ class SpatialMap(NDimensionalBinner):
     adaptive_max_radius: Optional[float] = None
     adaptive_fallback: str = "zero"
     _adaptive_parallel: bool = True
+    cv_folds: int = 10
+    cv_sigmas: Optional[NDArray[Any]] = None
+    cv_result: Optional[KernelBandwidthCVResult] = None
+    _cv_sigma_fixed: Optional[NDArray[Any]] = None
 
     def __init__(
         self,
@@ -882,6 +1002,8 @@ class SpatialMap(NDimensionalBinner):
         adaptive_alpha: float = 200.0,
         adaptive_max_radius: Optional[float] = None,
         adaptive_fallback: str = "zero",
+        cv_folds: int = 10,
+        cv_sigmas: Optional[Union[List[float], NDArray[Any]]] = None,
     ) -> None:
         # Initialize the parent class
         super().__init__()
@@ -898,6 +1020,9 @@ class SpatialMap(NDimensionalBinner):
         self.adaptive_alpha = adaptive_alpha
         self.adaptive_max_radius = adaptive_max_radius
         self.adaptive_fallback = adaptive_fallback
+        self.cv_folds = cv_folds
+        self.cv_sigmas = None if cv_sigmas is None else np.asarray(cv_sigmas, float)
+        self.cv_result = None
         self.min_duration = min_duration
         self.minbgrate = minbgrate
         self.n_shuff = n_shuff
@@ -1009,12 +1134,15 @@ class SpatialMap(NDimensionalBinner):
 
         # validate smoothing options
         _check_smooth_method(smooth_method, smooth_before_division)
+        if smooth_method in ("adaptive", "gaussian_cv"):
+            _check_spike_train(st, smooth_method)
+        if smooth_method == "gaussian_cv" and (
+            isinstance(cv_folds, (bool, np.bool_))
+            or not isinstance(cv_folds, (int, np.integer))
+            or cv_folds < 2
+        ):
+            raise ValueError("cv_folds must be an integer of at least 2")
         if smooth_method == "adaptive":
-            if not isinstance(st, nel.core._eventarray.SpikeTrainArray):
-                raise ValueError(
-                    "smooth_method='adaptive' requires spike trains "
-                    "(nelpy.SpikeTrainArray), not analog signals"
-                )
             if self.dim > 3:
                 raise ValueError("smooth_method='adaptive' supports at most 3 dimensions")
             _check_adaptive_fallback(adaptive_fallback)
@@ -1103,6 +1231,19 @@ class SpatialMap(NDimensionalBinner):
         # find place fields. Currently only collects metrics from peak field
         # self.find_fields()
 
+    @property
+    def cv_sigma(self) -> Optional[NDArray[Any]]:
+        """Width chosen for each unit with ``smooth_method="gaussian_cv"``."""
+        return None if self.cv_result is None else self.cv_result.sigma
+
+    def _cv_kwargs(self) -> dict[str, Any]:
+        """Options for the cross-validated kernel maps from the instance settings."""
+        return dict(
+            n_folds=self.cv_folds,
+            candidates=self.cv_sigmas,
+            sigma=self._cv_sigma_fixed,
+        )
+
     def _adaptive_kwargs(self) -> dict[str, Any]:
         """Keyword arguments for adaptive_smooth built from the instance settings."""
         return dict(
@@ -1179,6 +1320,7 @@ class SpatialMap(NDimensionalBinner):
                 interpolate_dwell=self.interpolate_dwell,
                 smooth_method=self.smooth_method,
                 adaptive_kwargs=self._adaptive_kwargs(),
+                cv_kwargs=self._cv_kwargs(),
             )
             return tc, st_run
 
@@ -1195,6 +1337,15 @@ class SpatialMap(NDimensionalBinner):
                 )
             ratemap = self._adaptive_ratemap(
                 st_run, counts, occupancy, self._adaptive_kwargs()
+            )
+        elif self.smooth_method == "gaussian_cv":
+            occupancy, ratemap = self._cv_spike_map(
+                st_run,
+                pos_run,
+                [self.x_edges],
+                self.interpolate_dwell,
+                self.smooth_mode,
+                self._cv_kwargs(),
             )
         elif (self.smooth_before_division or self.interpolate_dwell) and isinstance(
             st_run, nel.core._eventarray.SpikeTrainArray
@@ -1399,6 +1550,7 @@ class SpatialMap(NDimensionalBinner):
                 interpolate_dwell=self.interpolate_dwell,
                 smooth_method=self.smooth_method,
                 adaptive_kwargs=self._adaptive_kwargs(),
+                cv_kwargs=self._cv_kwargs(),
             )
             return tc, st_run
 
@@ -1419,6 +1571,15 @@ class SpatialMap(NDimensionalBinner):
                 )
             ratemap = self._adaptive_ratemap(
                 st_run, counts, occupancy, self._adaptive_kwargs()
+            )
+        elif self.smooth_method == "gaussian_cv":
+            occupancy, ratemap = self._cv_spike_map(
+                st_run,
+                pos_run,
+                [self.x_edges, self.y_edges],
+                self.interpolate_dwell,
+                self.smooth_mode,
+                self._cv_kwargs(),
             )
         elif (self.smooth_before_division or self.interpolate_dwell) and isinstance(
             st_run, nel.core._eventarray.SpikeTrainArray
@@ -1624,6 +1785,7 @@ class SpatialMap(NDimensionalBinner):
             interpolate_dwell=self.interpolate_dwell,
             smooth_method=self.smooth_method,
             adaptive_kwargs=self._adaptive_kwargs(),
+            cv_kwargs=self._cv_kwargs(),
         )
 
         return tc, st_run
@@ -1731,8 +1893,10 @@ class SpatialMap(NDimensionalBinner):
         pos_data_shuff = create_shuffled_coordinates(pos_run.data, n_shuff=self.n_shuff)
 
         # construct tuning curves for each position shuffle
-        # (avoid nested numba threading inside joblib workers)
+        # (avoid nested numba threading inside joblib workers). Cross-validated
+        # kernel maps keep the widths chosen for the observed data.
         self._adaptive_parallel = not self.parallel_shuff
+        self._cv_sigma_fixed = self.cv_sigma
         try:
             if self.parallel_shuff:
                 num_cores = min(multiprocessing.cpu_count(), len(pos_data_shuff))
@@ -1749,6 +1913,7 @@ class SpatialMap(NDimensionalBinner):
                 ]
         finally:
             self._adaptive_parallel = True
+            self._cv_sigma_fixed = None
 
         # calculate p values for the obs vs null
         _, pvalues, zscores = get_significant_events(
@@ -1947,6 +2112,8 @@ class SpatialMap(NDimensionalBinner):
                 np.nan if self.adaptive_max_radius is None else self.adaptive_max_radius
             )
             firingRateMap["adaptive_fallback"] = self.adaptive_fallback
+        if self.cv_sigma is not None:
+            firingRateMap["cv_sigma"] = self.cv_sigma
 
         # store position speed and timestamps
         if self.speed is None:

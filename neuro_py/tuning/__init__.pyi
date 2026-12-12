@@ -23,6 +23,9 @@ __all__ = (
     "AdaptiveSmoothResult",
     "adaptive_smooth_from_samples",
     "SampleAdaptiveSmoothResult",
+    "kernel_ratemap",
+    "kernel_bandwidth_cv",
+    "KernelBandwidthCVResult",
 )
 
 from .fields import (
@@ -49,7 +52,10 @@ from .fields import (
 from .maps import SpatialMap
 from .smoothing import (
     AdaptiveSmoothResult,
+    KernelBandwidthCVResult,
     SampleAdaptiveSmoothResult,
     adaptive_smooth,
     adaptive_smooth_from_samples,
+    kernel_bandwidth_cv,
+    kernel_ratemap,
 )
