@@ -321,7 +321,7 @@ def test_shuffles_refit_widths_by_default(monkeypatch):
     seen = _spy_on_shuffle_widths(monkeypatch)
     sm.shuffle_spatial_information()
     assert seen == [None, None, None]  # every shuffle cross-validates again
-    assert sm.cv_result is observed
+    np.testing.assert_array_equal(sm.cv_result.sigma, observed.sigma)
 
 
 def test_shuffles_can_reuse_observed_widths(monkeypatch):
@@ -334,7 +334,7 @@ def test_shuffles_can_reuse_observed_widths(monkeypatch):
     assert len(seen) == 3
     for sigma in seen:
         np.testing.assert_array_equal(sigma, observed.sigma)
-    assert sm.cv_result is observed
+    np.testing.assert_array_equal(sm.cv_result.sigma, observed.sigma)
     assert sm._cv_sigma_fixed is None
 
 
@@ -350,18 +350,19 @@ def test_remap_keeps_widths_with_their_map(n_dims, tmp_path, monkeypatch):
     sm = _cv_map(pos_asa, st, n_shuff=2, parallel_shuff=False, cv_shuffle="fixed",
                  speed_thres=1, place_field_min_size=10, place_field_max_size=200)
     observed, stored = sm.cv_result, sm.tc.ratemap.copy()
-    assert observed is not None and sm.tc.cv_result is observed
+    assert observed is not None
     # the same path with its samples rolled: a different map with different widths
     other = nel.AnalogSignalArray(data=np.roll(pos, 2500, axis=1), timestamps=t, fs=FS)
     mapper = sm.map_2d if n_dims == 2 else sm.map_1d
     tc_other, _ = mapper(pos=other)
-    assert tc_other.cv_result is not None and tc_other.cv_result is not observed
+    other_result = maps.cv_result_of(tc_other)
+    assert other_result is not None
     assert not np.array_equal(
-        np.nan_to_num(tc_other.cv_result.sigma), np.nan_to_num(observed.sigma)
+        np.nan_to_num(other_result.sigma), np.nan_to_num(observed.sigma)
     )
     # the stored map keeps its own widths for shuffles and export
     np.testing.assert_array_equal(sm.tc.ratemap, stored)
-    assert sm.cv_result is observed
+    np.testing.assert_array_equal(sm.cv_result.sigma, observed.sigma)
     seen = _spy_on_shuffle_widths(monkeypatch)
     sm.shuffle_spatial_information()
     for sigma in seen:
@@ -386,7 +387,8 @@ def test_binner_keeps_latest_cv_result(data2d):
     tc, _, _ = binner.create_nd_tuning_curve(
         st, pos_asa, edges, smooth_method="gaussian_cv"
     )
-    assert binner.cv_result is not None and tc.cv_result is binner.cv_result
+    assert binner.cv_result is not None
+    np.testing.assert_array_equal(maps.cv_result_of(tc).sigma, binner.cv_result.sigma)
 
 
 def test_fold_cuts_split_running_time_evenly():
@@ -467,3 +469,131 @@ def test_save_mat_file_records_cv_widths(tmp_path, data2d):
     frm = out["firingRateMap"]
     assert frm["smooth_method"][0, 0][0] == "gaussian_cv"
     np.testing.assert_allclose(np.ravel(frm["cv_sigma"][0, 0]), sm.cv_sigma)
+
+
+# ------------------------------------------------------------ unit identity
+def _with_unit_ids(st, ids):
+    return nel.SpikeTrainArray(timestamps=list(st.data), fs=st.fs, unit_ids=ids,
+                               support=st.support)
+
+
+@pytest.mark.parametrize("n_dims", [1, 2, 3])
+@pytest.mark.parametrize("smooth_method", ["gaussian", "gaussian_cv"])
+def test_tuning_curves_keep_spike_train_unit_ids(n_dims, smooth_method):
+    _, _, pos_asa, st = _data(n_dims, n=3000)
+    st = _with_unit_ids(st, [42, 7, 103])
+    sm = _cv_map(pos_asa, st, smooth_method=smooth_method, s_binsize=10,
+                 dim_minmax=[[0, 100]] * n_dims)
+    assert list(sm.tc.unit_ids) == [42, 7, 103]
+
+
+def test_cv_widths_follow_unit_selection_and_order():
+    _, _, pos_asa, st = _data(1, n=3000)
+    st = _with_unit_ids(st, [42, 7, 103])
+    sm = _cv_map(pos_asa, st, cv_sigmas=[1.0, 5.0, 20.0], s_binsize=10)
+    sigma, score = sm.cv_sigma, sm.cv_result.score
+    assert sigma[0] != sigma[1]  # distinguishable widths
+    reordered = sm._unit_subset([7, 42, 103])
+    np.testing.assert_array_equal(reordered.cv_sigma, sigma[[1, 0, 2]])
+    np.testing.assert_array_equal(reordered.cv_result.score, score[[1, 0, 2]])
+    np.testing.assert_array_equal(reordered.cv_result.candidates, [1.0, 5.0, 20.0])
+    single = sm._unit_subset([7])
+    np.testing.assert_array_equal(single.cv_sigma, sigma[[1]])
+
+
+def test_reordering_units_keeps_fixed_width_shuffle_pvalues():
+    _, _, pos_asa, st = _data(1, n=3000)
+    st = _with_unit_ids(st, [42, 7, 103])
+    sm = _cv_map(pos_asa, st, cv_sigmas=[1.0, 5.0, 20.0], s_binsize=10,
+                 cv_shuffle="fixed", n_shuff=30, parallel_shuff=False)
+    np.random.seed(3)
+    p = sm.shuffle_spatial_information()
+    reordered = sm._unit_subset([7, 42, 103])
+    np.random.seed(3)
+    np.testing.assert_array_equal(reordered.shuffle_spatial_information(), p[[1, 0, 2]])
+    single = sm._unit_subset([7])
+    np.random.seed(3)
+    np.testing.assert_array_equal(single.shuffle_spatial_information(), p[[1]])
+
+
+# ---------------------------------------------------------------- empty data
+@pytest.mark.parametrize("n_dims", [1, 2, 3])
+@pytest.mark.parametrize("case", ["no running", "no spikes while running"])
+def test_cv_handles_empty_running_data(case, n_dims):
+    t, _, pos_asa, st = _data(n_dims, n=3000)
+    kw = dict(s_binsize=10, dim_minmax=[[0, 100]] * n_dims)
+    if case == "no running":
+        kw["speed_thres"] = 1e9
+    else:
+        st = nel.SpikeTrainArray(timestamps=[np.array([t[-1] + 5.0])] * 2, fs=20000)
+    sm = _cv_map(pos_asa, st, **kw)
+    gauss = _cv_map(pos_asa, st, smooth_method="gaussian", **kw)
+    np.testing.assert_array_equal(sm.tc.ratemap, 0)
+    assert sm.tc.ratemap.shape == gauss.tc.ratemap.shape
+    assert np.isnan(sm.cv_sigma).all()
+
+
+def test_cv_with_some_silent_units_keeps_the_others():
+    _, _, pos_asa, st = _data(2, n=3000)
+    sm = _cv_map(pos_asa, st)  # unit 3 is silent
+    assert np.isfinite(sm.cv_sigma[:2]).all() and np.isnan(sm.cv_sigma[2])
+    np.testing.assert_array_equal(sm.tc.ratemap[2], 0)
+
+
+# ------------------------------------------------------ degenerate CV inputs
+def test_cv_needs_two_folds_with_dwell():
+    with pytest.raises(ValueError, match="at least 2"):
+        kernel_bandwidth_cv([[[1, 3]], [[0, 0]]], [[1, 1], [0, 0]], candidates=[0.5, 1, 2])
+    # nothing to choose when no unit fired: NaN widths, no error
+    res = kernel_bandwidth_cv(np.zeros((2, 1, 2)), [[1, 1], [0, 0]], candidates=[1, 2])
+    assert np.isnan(res.sigma).all()
+
+
+def test_spatialmap_cv_with_dwell_in_one_block_raises():
+    t, pos, pos_asa, st = _data(1, n=3000)
+    # the map's extent is only visited in the first block of time
+    x = np.where(t < t[-1] / 10, 5.0, 500.0)
+    pos_asa = nel.AnalogSignalArray(data=x[None], timestamps=t, fs=FS)
+    with pytest.raises(ValueError, match="at least 2"):
+        _cv_map(pos_asa, st, s_binsize=2, dim_minmax=[[0, 10]])
+
+
+@pytest.mark.parametrize(
+    "counts, occupancy, match",
+    [
+        ([1, 0, 1], [1, np.nan, 1], "occupancy"),
+        ([1, 0, 1], [1, -0.5, 1], "occupancy"),
+        ([1, np.nan, 1], [1, 1, 1], "spike_counts"),
+        ([1, -1, 1], [1, 1, 1], "spike_counts"),
+    ],
+)
+def test_kernel_ratemap_rejects_invalid_numbers(counts, occupancy, match):
+    with pytest.raises(ValueError, match=match):
+        kernel_ratemap(counts, occupancy, sigma=1)
+
+
+@pytest.mark.parametrize(
+    "counts, occupancy, match",
+    [
+        ([[[1, np.nan]], [[1, 2]]], [[1, 1], [1, 1]], "fold_spike_counts"),
+        ([[[1, -2]], [[1, 2]]], [[1, 1], [1, 1]], "fold_spike_counts"),
+        ([[[1, 2]], [[1, 2]]], [[1, np.inf], [1, 1]], "fold_occupancy"),
+    ],
+)
+def test_cv_rejects_invalid_numbers(counts, occupancy, match):
+    with pytest.raises(ValueError, match=match):
+        kernel_bandwidth_cv(counts, occupancy, candidates=[1, 2])
+
+
+# ------------------------------------------- matches counts-first Gaussian maps
+@pytest.mark.parametrize("n_dims", [1, 2])
+@pytest.mark.parametrize("interpolate_dwell", [False, True])
+def test_cv_with_one_width_matches_counts_first_gaussian(n_dims, interpolate_dwell):
+    _, _, pos_asa, st = _data(n_dims, n=6000)
+    kw = dict(s_binsize=4, interpolate_dwell=interpolate_dwell, minbgrate=0.2,
+              min_duration=0.05, dim_minmax=[[0, 100]] * n_dims)
+    cv = _cv_map(pos_asa, st, cv_sigmas=[6.0], **kw)
+    gauss = _cv_map(pos_asa, st, smooth_method="gaussian", tuning_curve_sigma=6.0,
+                    smooth_before_division=True, **kw)
+    np.testing.assert_array_equal(cv.cv_sigma[:2], 6.0)
+    np.testing.assert_allclose(cv.tc.ratemap, gauss.tc.ratemap, rtol=1e-10, atol=1e-12)

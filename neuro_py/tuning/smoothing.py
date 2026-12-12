@@ -879,6 +879,16 @@ def _smoothed_counts_and_occupancy(
     return spk, occ
 
 
+def _check_counts_and_occupancy(
+    counts: NDArray[Any], occ: NDArray[Any], counts_name: str, occ_name: str
+) -> None:
+    """Spike counts and dwell times must be non-negative and finite."""
+    if not np.all(np.isfinite(occ)) or np.any(occ < 0):
+        raise ValueError(f"{occ_name} must be non-negative and finite")
+    if not np.all(np.isfinite(counts)) or np.any(counts < 0):
+        raise ValueError(f"{counts_name} must be non-negative and finite")
+
+
 def kernel_ratemap(
     spike_counts: ArrayLike,
     occupancy: ArrayLike,
@@ -929,6 +939,7 @@ def kernel_ratemap(
     """
     occ = np.asarray(occupancy, dtype=np.float64)
     counts = np.asarray(spike_counts, dtype=np.float64)
+    _check_counts_and_occupancy(counts, occ, "spike_counts", "occupancy")
     single = counts.ndim == occ.ndim
     if single:
         counts = counts[None]
@@ -1021,6 +1032,11 @@ def kernel_bandwidth_cv(
       if they hold spikes (for example a spike placed by interpolating
       between position samples).
 
+    At least two folds need dwell time, so that every held-out fold has
+    training data; otherwise every width scores the same and a ValueError is
+    raised (unless no unit has spikes). Units without spikes get a NaN width.
+    Spike counts and occupancy must be non-negative and finite.
+
     References
     ----------
     Shimazaki H, Shinomoto S (2010). Kernel bandwidth optimization in spike
@@ -1049,8 +1065,14 @@ def kernel_bandwidth_cv(
     n_folds, n_units = counts.shape[:2]
     if n_folds < 2:
         raise ValueError("kernel_bandwidth_cv needs at least 2 folds")
-    if np.any(occ < 0) or not np.all(np.isfinite(occ)):
-        raise ValueError("fold_occupancy must be non-negative and finite")
+    _check_counts_and_occupancy(counts, occ, "fold_spike_counts", "fold_occupancy")
+    active = counts.reshape(n_folds, n_units, -1).sum(axis=(0, 2)) > 0
+    folds_with_dwell = int(np.count_nonzero(occ.reshape(n_folds, -1).sum(axis=1) > 0))
+    if active.any() and folds_with_dwell < 2:
+        raise ValueError(
+            f"only {folds_with_dwell} fold has dwell time; cross-validation needs at "
+            "least 2, so that each held-out fold has training data"
+        )
     shape = occ.shape[1:]
     sizes = _bin_sizes(bin_size, len(shape))
     if candidates is None:
@@ -1094,4 +1116,5 @@ def kernel_bandwidth_cv(
 
     sigma = cand[np.argmin(score, axis=1)]
     sigma[total_counts.reshape(n_units, -1).sum(axis=1) == 0] = np.nan
+    sigma[~np.isfinite(score).all(axis=1)] = np.nan
     return KernelBandwidthCVResult(sigma, cand, score)

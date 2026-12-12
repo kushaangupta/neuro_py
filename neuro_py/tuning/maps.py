@@ -346,8 +346,8 @@ def _check_smooth_method(smooth_method: str, smooth_before_division: bool) -> No
 def _fold_cuts(support: nel.EpochArray, n_folds: int) -> NDArray[np.float64]:
     """Times that split ``support`` into ``n_folds`` consecutive pieces of equal
     total duration (``n_folds - 1`` increasing times)."""
-    intervals = support.merge().data
-    if intervals.size == 0:
+    intervals = None if support.isempty else support.merge().data
+    if intervals is None or intervals.size == 0:
         return np.full(n_folds - 1, np.inf)
     cumulative = np.r_[0.0, np.cumsum(intervals[:, 1] - intervals[:, 0])]
     targets = cumulative[-1] * np.arange(1, n_folds) / n_folds
@@ -362,12 +362,55 @@ def _fold_of(times: NDArray[Any], cuts: NDArray[np.float64]) -> NDArray[np.intp]
     return np.searchsorted(cuts, times, side="right")
 
 
-def _check_spike_train(st_data: Any, smooth_method: str) -> None:
+def _check_spike_train(st_data: Any, smooth_method: str) -> nel.SpikeTrainArray:
     if not isinstance(st_data, nel.core._eventarray.SpikeTrainArray):
         raise ValueError(
             f"smooth_method={smooth_method!r} requires spike trains "
             "(nelpy.SpikeTrainArray), not analog signals"
         )
+    return st_data
+
+
+def _unit_kwargs(st_data: Any, n_units: int) -> dict[str, Any]:
+    """Unit IDs and labels of ``st_data``, for the tuning curve built from it."""
+    ids = getattr(st_data, "unit_ids", None)
+    if ids is None or len(ids) != n_units:
+        return {}
+    kwargs: dict[str, Any] = {"unit_ids": list(ids)}
+    labels = getattr(st_data, "unit_labels", None)
+    if labels is not None and len(labels) == n_units:
+        kwargs["unit_labels"] = list(labels)
+    return kwargs
+
+
+def _attach_cv_result(tc: Any, result: Optional[KernelBandwidthCVResult]) -> None:
+    """Store a cross-validation result on the tuning curve it produced.
+
+    Rows are keyed by unit ID, so `cv_result_of` stays right after nelpy
+    selects or reorders the curve's units.
+    """
+    attached = None if result is None else (tuple(tc.unit_ids), result)
+    setattr(tc, "_cv_result_by_unit", attached)
+
+
+def cv_result_of(tc: Any) -> Optional[KernelBandwidthCVResult]:
+    """Cross-validation result of a ``gaussian_cv`` tuning curve, in its unit order.
+
+    Returns None for other tuning curves, or if the curve holds units that
+    the result does not cover.
+    """
+    attached = getattr(tc, "_cv_result_by_unit", None)
+    if attached is None:
+        return None
+    ids, result = attached
+    row = {unit: i for i, unit in enumerate(ids)}
+    try:
+        rows = [row[unit] for unit in tc.unit_ids]
+    except KeyError:
+        return None
+    return KernelBandwidthCVResult(
+        result.sigma[rows], result.candidates, result.score[rows]
+    )
 
 
 class NDimensionalBinner:
@@ -441,7 +484,7 @@ class NDimensionalBinner:
             cross-validation (see `neuro_py.tuning.smoothing.kernel_bandwidth_cv`)
             and ignores ``tuning_curve_sigma``; it needs spike trains. The
             result is stored in ``cv_result`` and on the returned tuning
-            curve (``tc.cv_result``).
+            curve (read it with `cv_result_of`).
         adaptive_kwargs : dict, optional
             Keyword arguments for ``adaptive_smooth`` (``alpha``, ``max_radius``,
             ``fallback``, ``parallel``) when ``smooth_method="adaptive"``.
@@ -517,6 +560,7 @@ class NDimensionalBinner:
                 ratemap=ratemap,
                 extmin=bin_edges[0][0],
                 extmax=bin_edges[0][-1],
+                **_unit_kwargs(st_data, ratemap.shape[0]),
             )
         elif n_dims == 2:
             tc = nel.TuningCurve2D(
@@ -527,19 +571,25 @@ class NDimensionalBinner:
                 ext_ymax=bin_edges[1][-1],
                 ext_ny=len(bin_edges[1]) - 1,
                 ext_nx=len(bin_edges[0]) - 1,
+                **_unit_kwargs(st_data, ratemap.shape[0]),
             )
         else:
             # For N-dimensional (N > 2), use nelpy's TuningCurveND class
             # Calculate extents for each dimension
             ext_min = [bin_edges[i][0] for i in range(n_dims)]
             ext_max = [bin_edges[i][-1] for i in range(n_dims)]
-            tc = nel.TuningCurveND(ratemap=ratemap, ext_min=ext_min, ext_max=ext_max)
+            tc = nel.TuningCurveND(
+                ratemap=ratemap,
+                ext_min=ext_min,
+                ext_max=ext_max,
+                **_unit_kwargs(st_data, ratemap.shape[0]),
+            )
 
         tc._occupancy = occupancy
         _mark_silent_units(tc, silent)
         if smooth_method == "gaussian_cv":
             # the widths travel with the map they produced
-            tc.cv_result = cv_result
+            _attach_cv_result(tc, cv_result)
             self._store_cv_result(cv_result)
 
         # Apply smoothing if requested
@@ -624,12 +674,12 @@ class NDimensionalBinner:
         adaptive_kwargs: Optional[dict[str, Any]] = None,
     ) -> tuple[NDArray[Any], NDArray[Any]]:
         """Occupancy and adaptively smoothed rates (Hz) for N-dimensional bins."""
-        _check_spike_train(st_data, "adaptive")
+        spikes = _check_spike_train(st_data, "adaptive")
         occupancy, counts = self._occupancy_and_counts(
-            st_data, pos_data, bin_edges, interpolate_dwell
+            spikes, pos_data, bin_edges, interpolate_dwell
         )
         return occupancy, self._adaptive_ratemap(
-            st_data, counts, occupancy, adaptive_kwargs
+            spikes, counts, occupancy, adaptive_kwargs
         )
 
     def _occupancy_and_counts(
@@ -668,18 +718,18 @@ class NDimensionalBinner:
         blocks by time after interpolating over the whole recording, so the
         blocks add up to the full maps.
         """
-        _check_spike_train(st_data, "gaussian_cv")
+        spikes = _check_spike_train(st_data, "gaussian_cv")
         options = dict(cv_kwargs or {})
         n_folds = options.get("n_folds", 10)
         occupancy, counts = self._occupancy_and_counts(
-            st_data, pos_data, bin_edges, interpolate_dwell
+            spikes, pos_data, bin_edges, interpolate_dwell
         )
         bin_size = [(edges[-1] - edges[0]) / (len(edges) - 1) for edges in bin_edges]
         sigma = options.get("sigma")
         result = None
         if sigma is None:
             fold_occupancy, fold_counts = self._fold_occupancy_and_counts(
-                st_data,
+                spikes,
                 pos_data,
                 bin_edges,
                 interpolate_dwell,
@@ -725,6 +775,8 @@ class NDimensionalBinner:
         occupancy = binned(data.T, ts).reshape(occupancy.shape) / pos_data.fs
         # spike positions interpolated over the whole recording, as in the full map
         valid = ~np.isnan(data).any(axis=0)
+        if st_data.isempty:  # nelpy can hold None for units without spikes here
+            return occupancy, counts
         for unit, spikes in enumerate(st_data.data):
             positions = np.column_stack(
                 [
@@ -1022,7 +1074,9 @@ class SpatialMap(NDimensionalBinner):
         With ``smooth_method="gaussian_cv"``, the widths, candidates and
         cross-validation scores behind ``tc``; otherwise None. Maps returned
         by ``map_1d``/``map_2d``/``map_nd`` for other positions carry their own
-        result as ``tc.cv_result`` and leave this one unchanged.
+        result (read it with `neuro_py.tuning.maps.cv_result_of`) and leave
+        this one unchanged. Widths follow unit IDs when units are selected or
+        reordered.
     _min_allowed_gap : float
         Computed minimum allowed value for `max_gap` (seconds). This is
         calculated as (1/pos.fs) * (1 + tol) and is used when a user
@@ -1339,7 +1393,7 @@ class SpatialMap(NDimensionalBinner):
     @override
     def cv_result(self) -> Optional[KernelBandwidthCVResult]:
         """Cross-validation result behind the stored map ``tc``."""
-        return getattr(getattr(self, "tc", None), "cv_result", None)
+        return cv_result_of(getattr(self, "tc", None))
 
     @override
     def _store_cv_result(self, result: Optional[KernelBandwidthCVResult]) -> None:
@@ -1488,12 +1542,13 @@ class SpatialMap(NDimensionalBinner):
             ratemap=ratemap,
             extmin=self.x_edges[0],
             extmax=self.x_edges[-1],
+            **_unit_kwargs(st_run, ratemap.shape[0]),
         )
 
         tc._occupancy = occupancy
         _mark_silent_units(tc, silent)
         if self.smooth_method == "gaussian_cv":
-            tc.cv_result = cv_result
+            _attach_cv_result(tc, cv_result)
 
         if (
             self.smooth_method == "gaussian"
@@ -1729,11 +1784,12 @@ class SpatialMap(NDimensionalBinner):
             ext_ymax=self.y_edges[-1],
             ext_ny=ext_ny,
             ext_nx=ext_nx,
+            **_unit_kwargs(st_run, ratemap.shape[0]),
         )
         tc._occupancy = occupancy
         _mark_silent_units(tc, silent)
         if self.smooth_method == "gaussian_cv":
-            tc.cv_result = cv_result
+            _attach_cv_result(tc, cv_result)
 
         if (
             self.smooth_method == "gaussian"
