@@ -1007,9 +1007,19 @@ def kernel_bandwidth_cv(
     Folds made of contiguous blocks of time keep slow changes in firing and
     correlated position samples on one side of the split; randomly assigned
     samples would make the held-out data too similar to the training data and
-    favor too little smoothing. Where the training maps have no dwell time
-    within reach of a held-out bin, the unit's mean training rate is the
-    prediction.
+    favor too little smoothing.
+
+    Each training map is ``kernel_ratemap`` of the counts and dwell time summed
+    over the training folds: counts are kept in bins where the training folds
+    together have dwell time, even if the fold the spikes came from has none
+    there, as for the final map. Two cases differ from ``kernel_ratemap``:
+
+    - Where the smoothed training dwell time is zero (no training dwell within
+      reach of a held-out bin), the prediction is the unit's mean training
+      rate, where ``kernel_ratemap`` would give 0.
+    - Held-out bins without dwell time contribute nothing to the score, even
+      if they hold spikes (for example a spike placed by interpolating
+      between position samples).
 
     References
     ----------
@@ -1059,9 +1069,11 @@ def kernel_bandwidth_cv(
         seen = test_occ > 0
         if not seen.any():
             continue
-        train_occ = np.clip(total_occ - test_occ, 0.0, None)
-        train_counts = np.where(train_occ > 0, total_counts - counts[k], 0.0)
-        train_counts = np.clip(train_counts, 0.0, None)
+        # summed directly (not total minus held-out) so that bins visited
+        # only in the held-out fold have exactly zero training dwell
+        train = np.arange(n_folds) != k
+        train_occ = occ[train].sum(axis=0)
+        train_counts = np.where(train_occ > 0, counts[train].sum(axis=0), 0.0)
         test_counts = counts[k][:, seen]
         o = test_occ[seen]
         mean_rate = train_counts.reshape(n_units, -1).sum(axis=1) / max(

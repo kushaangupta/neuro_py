@@ -154,6 +154,59 @@ def test_cv_rejects_negative_occupancy():
         kernel_bandwidth_cv(np.ones((2, 1, 3)), -np.ones((2, 3)))
 
 
+def _score_with_kernel_ratemap(counts, occ, candidates):
+    """The CV score computed with kernel_ratemap of the pooled training folds."""
+    n_folds = occ.shape[0]
+    score = np.zeros((counts.shape[1], len(candidates)))
+    for k in range(n_folds):
+        train = np.arange(n_folds) != k
+        seen = occ[k] > 0
+        for i, s in enumerate(candidates):
+            lam = kernel_ratemap(counts[train].sum(0), occ[train].sum(0), s)
+            score[:, i] += np.sum(
+                (lam[:, seen] * occ[k][seen] - counts[k][:, seen]) ** 2 / occ[k][seen],
+                axis=1,
+            )
+    return score / occ.sum()
+
+
+def test_cv_training_map_is_kernel_ratemap_of_pooled_folds():
+    rng = np.random.default_rng(1)
+    occ = rng.uniform(0.5, 1, (3, 12))
+    occ[0, 5] = 0  # fold 0 never sampled bin 5 ...
+    counts = rng.poisson(3 * occ)[:, None, :].astype(float)
+    counts[0, 0, 5] = 9  # ... but has spikes there; folds 1 and 2 visited it
+    cand = [0.0, 0.5, 1.0, 3.0]
+    res = kernel_bandwidth_cv(counts, occ, candidates=cand)
+    np.testing.assert_allclose(res.score, _score_with_kernel_ratemap(counts, occ, cand))
+
+
+def test_cv_predicts_mean_rate_where_training_dwell_is_out_of_reach():
+    occ = np.ones((2, 8))
+    occ[0, 6:] = 0  # bins 6-7 visited only in fold 1
+    counts = np.ones((2, 1, 8))
+    counts[1, 0, 6:] = 4.0
+    res = kernel_bandwidth_cv(counts, occ, candidates=[0.0])
+    # held-out fold 1: bins 6-7 get fold 0's mean rate (1 Hz), not 0
+    fold1 = np.sum((1.0 - counts[1, 0, :6]) ** 2) + 2 * (1.0 - 4.0) ** 2
+    fold0 = 0.0  # fold 1 predicts fold 0's bins 0-5 exactly
+    np.testing.assert_allclose(res.score[0, 0], (fold0 + fold1) / occ.sum())
+    as_zero = _score_with_kernel_ratemap(counts, occ, [0.0])[0, 0]
+    assert as_zero > res.score[0, 0]
+
+
+def test_cv_ignores_spikes_in_bins_without_dwell():
+    rng = np.random.default_rng(2)
+    occ = rng.uniform(0.5, 1, (4, 10))
+    occ[:, 3] = 0  # no fold sampled bin 3
+    counts = rng.poisson(2 * occ)[:, None, :].astype(float)
+    base = kernel_bandwidth_cv(counts, occ, candidates=[0.5, 1, 3]).score
+    counts[2, 0, 3] = 7  # e.g. a spike placed there by interpolation
+    np.testing.assert_array_equal(
+        kernel_bandwidth_cv(counts, occ, candidates=[0.5, 1, 3]).score, base
+    )
+
+
 # ------------------------------------------------------------------ SpatialMap
 def _data(n_dims, n=30000, seed=0):
     rng = np.random.default_rng(seed)
@@ -248,11 +301,7 @@ def test_spatialmap_cv_rejects_bad_folds(folds, data2d):
         _cv_map(pos_asa, st, cv_folds=folds)
 
 
-def test_shuffles_reuse_observed_widths(data2d, monkeypatch):
-    _, _, pos_asa, st = _data(2, n=6000)
-    sm = _cv_map(pos_asa, st, n_shuff=3, parallel_shuff=False)
-    observed = sm.cv_result
-    assert observed is not None
+def _spy_on_shuffle_widths(monkeypatch):
     seen = []
     original = maps.SpatialMap._cv_spike_map
 
@@ -261,6 +310,26 @@ def test_shuffles_reuse_observed_widths(data2d, monkeypatch):
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(maps.SpatialMap, "_cv_spike_map", spy)
+    return seen
+
+
+def test_shuffles_refit_widths_by_default(monkeypatch):
+    _, _, pos_asa, st = _data(2, n=6000)
+    sm = _cv_map(pos_asa, st, n_shuff=3, parallel_shuff=False)
+    observed = sm.cv_result
+    assert observed is not None and sm.cv_shuffle == "refit"
+    seen = _spy_on_shuffle_widths(monkeypatch)
+    sm.shuffle_spatial_information()
+    assert seen == [None, None, None]  # every shuffle cross-validates again
+    assert sm.cv_result is observed
+
+
+def test_shuffles_can_reuse_observed_widths(monkeypatch):
+    _, _, pos_asa, st = _data(2, n=6000)
+    sm = _cv_map(pos_asa, st, n_shuff=3, parallel_shuff=False, cv_shuffle="fixed")
+    observed = sm.cv_result
+    assert observed is not None
+    seen = _spy_on_shuffle_widths(monkeypatch)
     sm.shuffle_spatial_information()
     assert len(seen) == 3
     for sigma in seen:
@@ -269,12 +338,121 @@ def test_shuffles_reuse_observed_widths(data2d, monkeypatch):
     assert sm._cv_sigma_fixed is None
 
 
-def test_time_folds_split_running_time_evenly():
+def test_rejects_unknown_cv_shuffle(data2d):
+    _, _, pos_asa, st = data2d
+    with pytest.raises(ValueError, match="cv_shuffle"):
+        _cv_map(pos_asa, st, cv_shuffle="frozen")
+
+
+@pytest.mark.parametrize("n_dims", [1, 2])
+def test_remap_keeps_widths_with_their_map(n_dims, tmp_path, monkeypatch):
+    t, pos, pos_asa, st = _data(n_dims, n=6000)
+    sm = _cv_map(pos_asa, st, n_shuff=2, parallel_shuff=False, cv_shuffle="fixed",
+                 speed_thres=1, place_field_min_size=10, place_field_max_size=200)
+    observed, stored = sm.cv_result, sm.tc.ratemap.copy()
+    assert observed is not None and sm.tc.cv_result is observed
+    # the same path with its samples rolled: a different map with different widths
+    other = nel.AnalogSignalArray(data=np.roll(pos, 2500, axis=1), timestamps=t, fs=FS)
+    mapper = sm.map_2d if n_dims == 2 else sm.map_1d
+    tc_other, _ = mapper(pos=other)
+    assert tc_other.cv_result is not None and tc_other.cv_result is not observed
+    assert not np.array_equal(
+        np.nan_to_num(tc_other.cv_result.sigma), np.nan_to_num(observed.sigma)
+    )
+    # the stored map keeps its own widths for shuffles and export
+    np.testing.assert_array_equal(sm.tc.ratemap, stored)
+    assert sm.cv_result is observed
+    seen = _spy_on_shuffle_widths(monkeypatch)
+    sm.shuffle_spatial_information()
+    for sigma in seen:
+        np.testing.assert_array_equal(sigma, observed.sigma)
+    if n_dims == 1:
+        return  # save_mat_file supports 2D maps only
+    sm.find_fields()
+    basepath = str(tmp_path / "session")
+    os.makedirs(basepath)
+    sm.save_mat_file(basepath)
+    frm = loadmat(os.path.join(basepath, "session.ratemap.firingRateMap.mat"))[
+        "firingRateMap"
+    ]
+    np.testing.assert_array_equal(np.ravel(frm["cv_sigma"][0, 0]), observed.sigma)
+    assert frm["cv_shuffle"][0, 0][0] == "fixed"
+
+
+def test_binner_keeps_latest_cv_result(data2d):
+    _, _, pos_asa, st = data2d
+    binner = maps.NDimensionalBinner()
+    edges = [np.arange(0, 104, 4.0)] * 2
+    tc, _, _ = binner.create_nd_tuning_curve(
+        st, pos_asa, edges, smooth_method="gaussian_cv"
+    )
+    assert binner.cv_result is not None and tc.cv_result is binner.cv_result
+
+
+def test_fold_cuts_split_running_time_evenly():
     support = nel.EpochArray([[0, 3], [10, 11], [20, 26]])
-    folds = maps._time_folds(support, 5)
-    np.testing.assert_allclose([f.duration for f in folds], 2.0)
-    np.testing.assert_allclose(folds[1].data, [[2, 3], [10, 11]])
-    np.testing.assert_allclose(folds[2].data, [[20, 22]])
+    cuts = maps._fold_cuts(support, 5)
+    # 2 s of running time per fold; a cut on an interval boundary moves to
+    # the start of the next interval
+    np.testing.assert_allclose(cuts, [2, 20, 22, 24])
+    times = np.array([0, 1.999, 2.0, 3.0, 10.5, 11.0, 20.0, 25.9])
+    np.testing.assert_array_equal(maps._fold_of(times, cuts), [0, 0, 1, 1, 1, 1, 2, 4])
+
+
+def _boundary_session():
+    """A 1D session with a tracking gap, a gap in the support and spikes on cuts."""
+    t = np.arange(0, 20, 1 / FS)
+    x = 50 + 40 * np.sin(2 * np.pi * t / 7)
+    x[(t > 6) & (t < 6.5)] = np.nan  # tracking gap inside an epoch
+    pos = nel.AnalogSignalArray(data=x[None], timestamps=t, fs=FS)
+    pos = pos[nel.EpochArray([[0, 11.0], [12.0, 20.0]])]
+    rng = np.random.default_rng(3)
+    # cuts mid-segment, in the tracking gap, on a sample, twice in the support
+    # gap (an empty fold) and on a sample
+    cuts = np.array([4.01, 6.25, 10.0, 11.2, 11.8, 15.0])
+    trains = [
+        np.sort(np.r_[rng.uniform(0, 20, 400), 4.01, 10.0, 15.0]),
+        np.array([4.01, 15.0]),
+    ]
+    st = nel.SpikeTrainArray(timestamps=trains, fs=20000, support=pos.support)
+    return pos, st[pos.support], cuts
+
+
+@pytest.mark.parametrize("interpolate_dwell", [False, True])
+def test_folds_add_up_to_full_map_per_bin(interpolate_dwell):
+    pos, st, cuts = _boundary_session()
+    binner = maps.NDimensionalBinner()
+    edges = [np.arange(0, 102, 2.0)]
+    occ, counts = binner._occupancy_and_counts(st, pos, edges, interpolate_dwell)
+    fold_occ, fold_counts = binner._fold_occupancy_and_counts(
+        st, pos, edges, interpolate_dwell, cuts
+    )
+    assert fold_occ.shape == (7, 50) and fold_counts.shape == (7, 2, 50)
+    np.testing.assert_allclose(fold_occ.sum(axis=0), occ, rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(fold_counts.sum(axis=0), counts)
+    # spikes exactly on a cut go to the later fold
+    np.testing.assert_array_equal(fold_counts[:, 1].sum(axis=1), [0, 1, 0, 0, 0, 0, 1])
+    # the fold inside the support gap is empty
+    assert fold_occ[4].sum() == 0 and fold_counts[4].sum() == 0
+
+
+@pytest.mark.parametrize("interpolate_dwell", [False, True])
+def test_spatialmap_folds_keep_every_spike(interpolate_dwell, monkeypatch):
+    _, _, pos_asa, st = _data(2, n=6000)
+    captured = {}
+    original = maps.kernel_bandwidth_cv
+
+    def spy(counts, occ, *args, **kwargs):
+        captured["counts"], captured["occ"] = counts, occ
+        return original(counts, occ, *args, **kwargs)
+
+    monkeypatch.setattr(maps, "kernel_bandwidth_cv", spy)
+    sm = _cv_map(pos_asa, st, interpolate_dwell=interpolate_dwell)
+    occ, counts = sm._occupancy_and_counts(
+        sm.st_run, sm.pos[sm.run_epochs], [sm.x_edges, sm.y_edges], interpolate_dwell
+    )
+    np.testing.assert_allclose(captured["occ"].sum(axis=0), occ, rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(captured["counts"].sum(axis=0), counts)
 
 
 def test_save_mat_file_records_cv_widths(tmp_path, data2d):
